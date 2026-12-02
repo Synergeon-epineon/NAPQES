@@ -365,24 +365,119 @@ impl Prf for crate::key::SecretBytes {
 /// in a key object, a static or a thread-local. The state it holds is
 /// equivalent to `sk_fmt` and, like the per-call `Hmac` values it replaces,
 /// is not wiped on drop: `hmac` 0.12 offers no zeroisation.
-pub(crate) struct HmacKey(HmacSha256);
+pub(crate) struct HmacKey {
+    mac: HmacSha256,
+    /// SHA-256 states after absorbing the inner (ipad) and outer (opad) key blocks. Set when the
+    /// key is at most one block long, which the v8 format subkey always is (32 bytes).
+    pads: Option<([u32; 8], [u32; 8])>,
+}
+
+/// SHA-256 initial state (FIPS 180-4, 5.3.3).
+const SHA256_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+/// Longest message whose SHA-256 padding still fits in one 64-byte block.
+const ONE_BLOCK_MAX: usize = 55;
 
 impl HmacKey {
     pub(crate) fn new(kb: &[u8]) -> Self {
-        Self(HmacSha256::new_from_slice(kb).expect("hmac"))
+        let pads = if kb.len() <= 64 {
+            // RFC 2104: a key of at most one block is zero-padded to 64 bytes.
+            let mut ki = [0x36u8; 64];
+            let mut ko = [0x5cu8; 64];
+            for (j, b) in kb.iter().enumerate() {
+                ki[j] ^= b;
+                ko[j] ^= b;
+            }
+            let mut inner = SHA256_IV;
+            sha2::compress256(&mut inner, &[ki.into()]);
+            let mut outer = SHA256_IV;
+            sha2::compress256(&mut outer, &[ko.into()]);
+            for b in ki.iter_mut().chain(ko.iter_mut()) {
+                // Wipe the key-derived blocks; volatile so the writes are not optimised away.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            Some((inner, outer))
+        } else {
+            None
+        };
+        Self { mac: HmacSha256::new_from_slice(kb).expect("hmac"), pads }
     }
+}
+
+/// Write a SHA-256 state as its 32-byte big-endian digest.
+#[inline]
+fn sha256_state_bytes(st: &[u32; 8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (j, w) in st.iter().enumerate() {
+        out[4 * j..4 * j + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    out
 }
 
 impl Prf for HmacKey {
     #[inline]
     fn prf(&self, data: &[u8]) -> [u8; 32] {
-        let mut mac = self.0.clone();
+        if let (Some((inner, outer)), true) = (self.pads, data.len() <= ONE_BLOCK_MAX) {
+            // HMAC(k, m) = H((k ^ opad) || H((k ^ ipad) || m)). The key blocks are already
+            // absorbed, so each hash is one more compression of one padded block.
+            let mut blk = [0u8; 64];
+            blk[..data.len()].copy_from_slice(data);
+            blk[data.len()] = 0x80;
+            blk[56..].copy_from_slice(&(((64 + data.len()) as u64) * 8).to_be_bytes());
+            let mut st = inner;
+            sha2::compress256(&mut st, &[blk.into()]);
+
+            let mut ob = [0u8; 64];
+            ob[..32].copy_from_slice(&sha256_state_bytes(&st));
+            ob[32] = 0x80;
+            ob[56..].copy_from_slice(&((64u64 + 32) * 8).to_be_bytes());
+            let mut st = outer;
+            sha2::compress256(&mut st, &[ob.into()]);
+            return sha256_state_bytes(&st);
+        }
+        let mut mac = self.mac.clone();
         mac.update(data);
         let r = mac.finalize().into_bytes();
         let mut out = [0u8; 32];
         out.copy_from_slice(&r);
         out
     }
+}
+
+/// A derivation input `tag || nonce || counter`, kept on the stack when it fits (it always does
+/// for the 16-byte nonce) and on the heap otherwise, so no input length can make it panic.
+enum DerivInput {
+    Stack([u8; 48], usize),
+    Heap(Vec<u8>),
+}
+
+impl std::ops::Deref for DerivInput {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            DerivInput::Stack(b, n) => &b[..*n],
+            DerivInput::Heap(v) => v,
+        }
+    }
+}
+
+#[inline]
+fn deriv_input(tag: u8, nonce: &[u8], tail: &[u8]) -> DerivInput {
+    let n = 1 + nonce.len() + tail.len();
+    if n > 48 {
+        let mut v = Vec::with_capacity(n);
+        v.push(tag);
+        v.extend_from_slice(nonce);
+        v.extend_from_slice(tail);
+        return DerivInput::Heap(v);
+    }
+    let mut b = [0u8; 48];
+    b[0] = tag;
+    b[1..1 + nonce.len()].copy_from_slice(nonce);
+    b[1 + nonce.len()..n].copy_from_slice(tail);
+    DerivInput::Stack(b, n)
 }
 
 fn be5(n: u64) -> [u8; 5] {
@@ -437,20 +532,14 @@ fn u32_from_be4(b: &[u8]) -> u32 {
 const TWO_POW_64: f64 = 18446744073709551616.0_f64;
 
 fn is_noise_pos(kb: &(impl Prf + ?Sized), nonce: &[u8], ct_pos: u64, noise_p: f64) -> bool {
-    let mut buf = Vec::with_capacity(1 + nonce.len() + 5);
-    buf.push(0x00);
-    buf.extend_from_slice(nonce);
-    buf.extend_from_slice(&be5(ct_pos));
+    let buf = deriv_input(0x00, nonce, &be5(ct_pos));
     let d = kb.prf(&buf);
     let v = u64_from_be8(&d[..8]) as f64 / TWO_POW_64;
     v < noise_p
 }
 
 fn derive_addend(kb: &(impl Prf + ?Sized), nonce: &[u8], real_idx: u64, key_element: u64) -> u64 {
-    let mut buf = Vec::with_capacity(1 + nonce.len() + 5);
-    buf.push(0x01);
-    buf.extend_from_slice(nonce);
-    buf.extend_from_slice(&be5(real_idx));
+    let buf = deriv_input(0x01, nonce, &be5(real_idx));
     let d = kb.prf(&buf);
     // CVF-16: `key_element >= MIN_KEY_PRIME >= 2` after validate_key, so
     // `key_element - 1 >= 1` and the modulus is well defined. The debug
@@ -463,20 +552,14 @@ fn derive_addend(kb: &(impl Prf + ?Sized), nonce: &[u8], real_idx: u64, key_elem
 }
 
 fn derive_noise_char(kb: &(impl Prf + ?Sized), nonce: &[u8], ct_pos: u64) -> u64 {
-    let mut buf = Vec::with_capacity(1 + nonce.len() + 5);
-    buf.push(0x04);
-    buf.extend_from_slice(nonce);
-    buf.extend_from_slice(&be5(ct_pos));
+    let buf = deriv_input(0x04, nonce, &be5(ct_pos));
     let d = kb.prf(&buf);
     // CVF-42: named constants replace the bare `% 96) + 32` literal.
     (u32_from_be4(&d[..4]) as u64 % NOISE_ALPHABET) + ASCII_PRINTABLE_BASE
 }
 
 fn derive_noise_token_addend(kb: &(impl Prf + ?Sized), nonce: &[u8], ct_pos: u64, key_element: u64) -> u64 {
-    let mut buf = Vec::with_capacity(1 + nonce.len() + 5);
-    buf.push(0x05);
-    buf.extend_from_slice(nonce);
-    buf.extend_from_slice(&be5(ct_pos));
+    let buf = deriv_input(0x05, nonce, &be5(ct_pos));
     let d = kb.prf(&buf);
     // CVF-16: same invariant as derive_addend — validate_key enforces
     // key_element >= MIN_KEY_PRIME so key_element - 1 is well defined.
@@ -488,9 +571,7 @@ fn derive_noise_token_addend(kb: &(impl Prf + ?Sized), nonce: &[u8], ct_pos: u64
 }
 
 fn derive_noise_p(kb: &(impl Prf + ?Sized), nonce: &[u8]) -> f64 {
-    let mut buf = Vec::with_capacity(1 + nonce.len());
-    buf.push(0x02);
-    buf.extend_from_slice(nonce);
+    let buf = deriv_input(0x02, nonce, &[]);
     let d = kb.prf(&buf);
     let t = u64_from_be8(&d[..8]) as f64 / TWO_POW_64;
     // CVF-42: named constants replace bare 0.75/0.99 literals; CVF-30 flags
@@ -598,9 +679,7 @@ fn validate_key(key: &[u64]) -> Result<(), String> {
 /// platforms. The legacy v7 path keeps [`derive_noise_p`] and stays
 /// byte-compatible.
 fn derive_noise_threshold_v8(kb: &(impl Prf + ?Sized), nonce: &[u8]) -> u64 {
-    let mut buf = Vec::with_capacity(1 + nonce.len());
-    buf.push(0x02);
-    buf.extend_from_slice(nonce);
+    let buf = deriv_input(0x02, nonce, &[]);
     let d = kb.prf(&buf);
     let tau = u64_from_be8(&d[..8]) as u128;
     THETA_MIN + ((tau * (THETA_MAX - THETA_MIN) as u128) >> 64) as u64
@@ -608,10 +687,7 @@ fn derive_noise_threshold_v8(kb: &(impl Prf + ?Sized), nonce: &[u8]) -> u64 {
 
 /// Integer-arithmetic counterpart of [`is_noise_pos`] for v8.
 fn is_noise_pos_v8(kb: &(impl Prf + ?Sized), nonce: &[u8], ct_pos: u64, theta: u64) -> bool {
-    let mut buf = Vec::with_capacity(1 + nonce.len() + 5);
-    buf.push(0x00);
-    buf.extend_from_slice(nonce);
-    buf.extend_from_slice(&be5(ct_pos));
+    let buf = deriv_input(0x00, nonce, &be5(ct_pos));
     let d = kb.prf(&buf);
     u64_from_be8(&d[..8]) < theta
 }
@@ -784,10 +860,7 @@ fn pad_to_block(msg: &[u32], kb: &(impl Prf + ?Sized), nonce: &[u8], block_size:
     out.push((n & 0xFF) as u32);
     out.extend_from_slice(msg);
     for i in 0..pad_len {
-        let mut buf = Vec::with_capacity(1 + nonce.len() + 4);
-        buf.push(0x06);
-        buf.extend_from_slice(nonce);
-        buf.extend_from_slice(&(i as u32).to_be_bytes());
+        let buf = deriv_input(0x06, nonce, &(i as u32).to_be_bytes());
         let d = kb.prf(&buf);
         // CVF-42: named constants replace bare `% 95) + 32` literal.
         out.push(((u32_from_be4(&d[..4]) as u64 % PAD_ALPHABET) + ASCII_PRINTABLE_BASE) as u32); // [32, 126]
@@ -808,10 +881,7 @@ fn varint_keystream(kb: &(impl Prf + ?Sized), nonce: &[u8], length: usize) -> Ve
     let mut out = Vec::with_capacity(length + 32);
     let mut block: u32 = 0;
     while out.len() < length {
-        let mut buf = Vec::with_capacity(1 + nonce.len() + 4);
-        buf.push(0x07);
-        buf.extend_from_slice(nonce);
-        buf.extend_from_slice(&block.to_be_bytes());
+        let buf = deriv_input(0x07, nonce, &block.to_be_bytes());
         out.extend_from_slice(&kb.prf(&buf));
         block += 1;
     }

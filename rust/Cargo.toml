@@ -50,7 +50,8 @@ ct_bench = []
 
 [dependencies]
 hmac = "0.12"
-sha2 = "0.10"
+# "compress" exposes compress256, which HmacKey uses for one-block HMACs.
+sha2 = { version = "0.10", features = ["compress"] }
 base64 = "0.22"
 rand = "0.8"
 subtle = "2"
