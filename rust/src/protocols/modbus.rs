@@ -93,6 +93,72 @@ pub fn reconstruct(header: &MbapHeader, pdu: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Largest legal `length` field: a Modbus TCP ADU is at most 260 bytes, so
+/// unit_id + PDU is at most 254 bytes.
+pub const MAX_MBAP_LENGTH: u16 = 254;
+/// Smallest legal `length` field: unit_id + function code.
+pub const MIN_MBAP_LENGTH: u16 = 2;
+/// Bytes of the compact sealed form that precede the PDU.
+pub const SEALED_PREFIX_SIZE: usize = 3;
+
+/// Validate a 7-byte MBAP header and return it plus the number of bytes that
+/// follow it in the ADU (`length - 1`).
+pub fn parse_mbap(hdr: &[u8; MBAP_HEADER_SIZE]) -> Result<(MbapHeader, usize), ModbusError> {
+    let transaction_id = u16::from_be_bytes([hdr[0], hdr[1]]);
+    let protocol_id    = u16::from_be_bytes([hdr[2], hdr[3]]);
+    let length         = u16::from_be_bytes([hdr[4], hdr[5]]);
+    if protocol_id != MODBUS_PROTOCOL_ID {
+        return Err(ModbusError::BadProtocolId(protocol_id));
+    }
+    if !(MIN_MBAP_LENGTH..=MAX_MBAP_LENGTH).contains(&length) {
+        return Err(ModbusError::LengthMismatch {
+            declared: length as usize,
+            available: MAX_MBAP_LENGTH as usize,
+        });
+    }
+    Ok((MbapHeader { transaction_id, length, unit_id: hdr[6] }, length as usize - 1))
+}
+
+/// Compact sealed form used by the LegacyShield gateway:
+/// `transaction_id(2 BE) || unit_id(1) || PDU`.
+///
+/// The protocol id is always zero and the length is implied, so neither is
+/// carried. A read request (FC 0x03, 5-byte PDU) seals to 8 bytes and stays in
+/// the smallest NAPQES padding bucket (16).
+pub fn seal_form(header: &MbapHeader, pdu: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SEALED_PREFIX_SIZE + pdu.len());
+    out.extend_from_slice(&header.transaction_id.to_be_bytes());
+    out.push(header.unit_id);
+    out.extend_from_slice(pdu);
+    out
+}
+
+/// Rebuild the full Modbus TCP ADU from [`seal_form`] output, keeping the
+/// original transaction id.
+pub fn rebuild_from_sealed(sealed: &[u8]) -> Result<(MbapHeader, Vec<u8>), ModbusError> {
+    if sealed.len() < SEALED_PREFIX_SIZE + 1 {
+        return Err(ModbusError::TooShort { have: sealed.len(), need: SEALED_PREFIX_SIZE + 1 });
+    }
+    let length = (sealed.len() - 2) as u16; // unit_id + PDU
+    if length > MAX_MBAP_LENGTH {
+        return Err(ModbusError::LengthMismatch {
+            declared: length as usize,
+            available: MAX_MBAP_LENGTH as usize,
+        });
+    }
+    let header = MbapHeader {
+        transaction_id: u16::from_be_bytes([sealed[0], sealed[1]]),
+        length,
+        unit_id: sealed[2],
+    };
+    let mut adu = Vec::with_capacity(6 + length as usize);
+    adu.extend_from_slice(&sealed[0..2]);
+    adu.extend_from_slice(&MODBUS_PROTOCOL_ID.to_be_bytes());
+    adu.extend_from_slice(&length.to_be_bytes());
+    adu.extend_from_slice(&sealed[2..]);
+    Ok((header, adu))
+}
+
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -137,5 +203,28 @@ mod tests {
             extract_pdu(&SAMPLE[..4]),
             Err(ModbusError::TooShort { .. })
         ));
+    }
+
+    #[test]
+    fn compact_seal_roundtrip_keeps_transaction_id() {
+        let mut adu = SAMPLE.to_vec();
+        adu[0] = 0xBE; adu[1] = 0xEF;
+        let hdr_bytes: [u8; MBAP_HEADER_SIZE] = adu[..7].try_into().unwrap();
+        let (hdr, rest) = parse_mbap(&hdr_bytes).unwrap();
+        assert_eq!(rest, 5);
+        let sealed = seal_form(&hdr, &adu[7..]);
+        assert_eq!(sealed.len(), 8); // stays in NAPQES bucket 16
+        let (hdr2, rebuilt) = rebuild_from_sealed(&sealed).unwrap();
+        assert_eq!(hdr2.transaction_id, 0xBEEF);
+        assert_eq!(rebuilt, adu);
+    }
+
+    #[test]
+    fn mbap_length_bounds_enforced() {
+        let mut h: [u8; MBAP_HEADER_SIZE] = SAMPLE[..7].try_into().unwrap();
+        h[4] = 0x00; h[5] = 0x01; // length 1: no function code
+        assert!(parse_mbap(&h).is_err());
+        h[4] = 0x00; h[5] = 0xFF; // length 255 > 254
+        assert!(parse_mbap(&h).is_err());
     }
 }

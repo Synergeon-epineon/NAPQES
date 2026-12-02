@@ -53,6 +53,7 @@
 
 pub mod self_test;
 pub mod kem;
+pub mod gateway;
 pub mod kem_exchange;
 pub mod ot_frame;
 pub mod protocols;
