@@ -76,6 +76,14 @@ clap = { version = "4", features = ["derive"] }
 socket2 = "0.6"
 syslog = "6"
 
+# Use the CPU's SHA-256 instructions on 64-bit ARM. sha2 0.10 uses the ARMv8
+# SHA instructions only with its "asm" feature; it checks the CPU at run time
+# and falls back to software. x86-64 already detects SHA-NI without it, and
+# the soft_sha feature above still forces software on every target. Output
+# is unchanged: it is the same SHA-256.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 [dev-dependencies]
 dudect-bencher = "0.6"
 
