@@ -70,6 +70,9 @@ serde_json = "1"
 # none of which the AEAD or the OT gateway use.
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
 clap = { version = "4", features = ["derive"] }
+# TCP keepalive on the LegacyShield tunnel and field-device sockets (already
+# in the tree through tokio).
+socket2 = "0.6"
 syslog = "6"
 
 [dev-dependencies]
@@ -108,6 +111,11 @@ required-features = ["ct_bench"]
 
 [[example]]
 name = "file_bench"
+required-features = ["experimental-stream"]
+
+# Capacity-planning numbers for docs/NAPQES_USE_CASES_AND_AZURE_SIZING.md.
+[[example]]
+name = "capacity_bench"
 required-features = ["experimental-stream"]
 
 [[test]]

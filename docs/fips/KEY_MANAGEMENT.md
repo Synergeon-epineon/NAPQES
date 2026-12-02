@@ -189,14 +189,15 @@ the derived key remains secure as long as *either* component holds.
 
 | Component | Mechanism | Shared secret |
 |---|---|---|
-| Post-quantum | FrodoKEM-640-AES (unstructured LWE, NIST level 1) | 16 bytes |
+| Post-quantum | FrodoKEM-640-SHAKE (unstructured LWE, NIST level 1) | 16 bytes |
 | Classical | X25519, ephemeral-static (RFC 7748) | 32 bytes |
 
 Derivation:
 
 1. `ikm = ss_frodo || ss_x25519` (48 bytes, fixed order).
 2. `seed = HKDF-SHA256(salt = "NAPQES-hybrid-FrodoKEM640AES-X25519-prime-key",
-   ikm, info = transcript, L = 32)`.
+   ikm, info = transcript, L = 32)`. The salt is a frozen label that predates
+   the move to FrodoKEM-640-SHAKE; it names no algorithm in use.
    Because HKDF-Extract is a PRF keyed by the salt, recovering `seed`
    requires breaking **every** concatenated component — this is what makes
    the construction a true hybrid rather than a concatenated fallback.
@@ -236,6 +237,37 @@ When a KDF is used to derive the prime-tuple key from a master secret,
 the KDF output MUST be used to select prime elements via rejection sampling
 (as in `generate_prime_numbers`). Feeding raw KDF output as prime elements
 without validation would produce invalid keys.
+
+### 4.4 LegacyShield gateway key exchange (LSK2)
+
+The LegacyShield gateway pair (`rust/src/kem_exchange.rs`) establishes its
+NAPQES v8 session key with its own authenticated exchange, LSK2. It
+combines three independent secrets:
+
+| Component | Mechanism | Shared secret |
+|---|---|---|
+| Post-quantum | FrodoKEM, SHAKE variant; default **FrodoKEM-1344-SHAKE** (NIST level 5), 976 (level 3) and 640 (level 1) configurable | 32 / 24 / 16 bytes |
+| Classical | X25519, ephemeral on both sides (RFC 7748) | 32 bytes |
+| Symmetric | Commissioning pre-shared key, at least 32 bytes | — |
+
+`prk = HMAC-SHA256(PSK, "LSK2 key" || lp(ss_pq) || ss_ec || th)`. `th` is
+the SHA-256 transcript hash over the magic, the one-byte suite identifier
+and every public value. Against a passive attacker, the session key stays
+secret while **any one** component holds. PSK-keyed confirmation tags
+authenticate both sides. Small-order X25519 points are refused.
+
+Configuration (`gateway_config.json`):
+
+| Field | Side | Default |
+|---|---|---|
+| `kem_suite` | server | `"FrodoKEM-1344-SHAKE"` |
+| `kem_accept_suites` | client | `["FrodoKEM-1344-SHAKE"]` |
+| `kem_exchange_timeout_secs` | both | 15 |
+| `kem_rekey_interval_secs` | client | 3600 |
+
+Nothing is negotiated. The client refuses any suite outside
+`kem_accept_suites` and raises `KEM_SUITE_REJECTED`. The 976 and 1344
+decapsulation known answers (official reference vectors) run in POST KAT-8.
 
 ---
 

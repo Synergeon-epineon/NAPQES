@@ -1,7 +1,12 @@
-//! FrodoKEM-640-AES + NAPQES key establishment (Rust port of napqes_kem.py).
+//! FrodoKEM-640-SHAKE + NAPQES key establishment (Rust port of napqes_kem.py).
+//!
+//! The functions below that are not tied to a [`KemSuite`] use
+//! FrodoKEM-640-SHAKE, for compatibility with `napqes_kem.py`. [`KemSuite`]
+//! gives all three FrodoKEM parameter sets (640, 976, 1344; SHAKE only) and is
+//! what the LegacyShield key exchange (`kem_exchange`) uses.
 //!
 //! Two-phase protocol:
-//!   1. KEM phase   — FrodoKEM-640-AES derives a 16-byte shared secret.
+//!   1. KEM phase   — FrodoKEM-640-SHAKE derives a 16-byte shared secret.
 //!   2. Derive phase — HKDF-SHA256 → counter-mode HMAC-SHA256 produces
 //!                     a valid NAPQES prime-list key (13 distinct primes from
 //!                     [1 000 000, 15 000 000]).
@@ -18,7 +23,7 @@ use std::collections::HashSet;
 
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use pqcrypto_frodo::frodokem640aes::{self, Ciphertext, PublicKey, SecretKey};
+use pqcrypto_frodo::frodokem640shake::{self, Ciphertext, PublicKey, SecretKey};
 use pqcrypto_traits::kem::{
     Ciphertext as _, PublicKey as _, SecretKey as _, SharedSecret as _,
 };
@@ -42,12 +47,12 @@ const HKDF_INFO: &[u8] = b"v1";
 /// the other.
 const HKDF_INFO_V8_SK: &[u8] = b"v1-sk-v8";
 
-/// Generate a FrodoKEM-640-AES keypair.
+/// Generate a FrodoKEM-640-SHAKE keypair.
 ///
 /// Returns `(public_key_bytes, secret_key_bytes)`.
 /// Publish `public_key_bytes`; keep `secret_key_bytes` confidential.
 pub fn keygen() -> (Vec<u8>, Vec<u8>) {
-    let (pk, sk) = frodokem640aes::keypair();
+    let (pk, sk) = frodokem640shake::keypair();
     (pk.as_bytes().to_vec(), sk.as_bytes().to_vec())
 }
 
@@ -58,13 +63,13 @@ pub fn keygen() -> (Vec<u8>, Vec<u8>) {
 ///
 /// # Errors
 ///
-/// Returns `Err` if `public_key` is not a valid FrodoKEM-640-AES public key.
+/// Returns `Err` if `public_key` is not a valid FrodoKEM-640-SHAKE public key.
 pub fn encapsulate(public_key: &[u8]) -> Result<(Vec<u8>, Vec<u64>), String> {
     #[cfg(feature = "fips_gate")]
     crate::self_test::require_post().map_err(|e| e.to_string())?;
     let pk = PublicKey::from_bytes(public_key)
-        .map_err(|_| "invalid FrodoKEM-640-AES public key".to_string())?;
-    let (ss, ct) = frodokem640aes::encapsulate(&pk);
+        .map_err(|_| "invalid FrodoKEM-640-SHAKE public key".to_string())?;
+    let (ss, ct) = frodokem640shake::encapsulate(&pk);
     Ok((ct.as_bytes().to_vec(), derive_napqes_key(ss.as_bytes())))
 }
 
@@ -74,15 +79,15 @@ pub fn encapsulate(public_key: &[u8]) -> Result<(Vec<u8>, Vec<u64>), String> {
 ///
 /// # Errors
 ///
-/// Returns `Err` if the ciphertext or secret key are not valid FrodoKEM-640-AES bytes.
+/// Returns `Err` if the ciphertext or secret key are not valid FrodoKEM-640-SHAKE bytes.
 pub fn decapsulate(ciphertext: &[u8], secret_key: &[u8]) -> Result<Vec<u64>, String> {
     #[cfg(feature = "fips_gate")]
     crate::self_test::require_post().map_err(|e| e.to_string())?;
     let ct = Ciphertext::from_bytes(ciphertext)
-        .map_err(|_| "invalid FrodoKEM-640-AES ciphertext".to_string())?;
+        .map_err(|_| "invalid FrodoKEM-640-SHAKE ciphertext".to_string())?;
     let sk = SecretKey::from_bytes(secret_key)
-        .map_err(|_| "invalid FrodoKEM-640-AES secret key".to_string())?;
-    let ss = frodokem640aes::decapsulate(&ct, &sk);
+        .map_err(|_| "invalid FrodoKEM-640-SHAKE secret key".to_string())?;
+    let ss = frodokem640shake::decapsulate(&ct, &sk);
     Ok(derive_napqes_key(ss.as_bytes()))
 }
 
@@ -108,9 +113,177 @@ pub fn encapsulate_v8(public_key: &[u8]) -> Result<(Vec<u8>, crate::NapqesKey), 
     #[cfg(feature = "fips_gate")]
     crate::self_test::require_post().map_err(|e| e.to_string())?;
     let pk = PublicKey::from_bytes(public_key)
-        .map_err(|_| "invalid FrodoKEM-640-AES public key".to_string())?;
-    let (ss, ct) = frodokem640aes::encapsulate(&pk);
+        .map_err(|_| "invalid FrodoKEM-640-SHAKE public key".to_string())?;
+    let (ss, ct) = frodokem640shake::encapsulate(&pk);
     Ok((ct.as_bytes().to_vec(), derive_v8_key(ss.as_bytes())?))
+}
+
+// ─── Parameter sets ──────────────────────────────────────────────────────────
+//
+// NAPQES uses the SHAKE variants of FrodoKEM only (matrix A expanded with
+// SHAKE128; no AES). The encoding is that of the NIST Round-3 specification,
+// as implemented by `pqcrypto-frodo` 0.4: ciphertexts carry no salt. The 2023
+// revision of the specification adds a salt and therefore larger ciphertexts;
+// it would be a new suite with a new identifier.
+
+/// A FrodoKEM parameter set, for protocols that carry and bind a suite
+/// identifier (the LegacyShield key exchange, `kem_exchange`).
+///
+/// [`KemSuite::id`] is the one-byte identifier used on the wire. Identifiers
+/// are permanent: a new parameter set or encoding gets a new identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KemSuite {
+    /// FrodoKEM-640-SHAKE, NIST security level 1.
+    Frodo640Shake,
+    /// FrodoKEM-976-SHAKE, NIST security level 3.
+    Frodo976Shake,
+    /// FrodoKEM-1344-SHAKE, NIST security level 5.
+    Frodo1344Shake,
+}
+
+/// Run `$body` with `$m` bound to the `pqcrypto-frodo` module of `$suite`.
+macro_rules! with_frodo {
+    ($suite:expr, $m:ident => $body:expr) => {
+        match $suite {
+            KemSuite::Frodo640Shake => {
+                use pqcrypto_frodo::frodokem640shake as $m;
+                $body
+            }
+            KemSuite::Frodo976Shake => {
+                use pqcrypto_frodo::frodokem976shake as $m;
+                $body
+            }
+            KemSuite::Frodo1344Shake => {
+                use pqcrypto_frodo::frodokem1344shake as $m;
+                $body
+            }
+        }
+    };
+}
+
+impl KemSuite {
+    /// Every suite, from the lowest security level to the highest.
+    pub const ALL: [KemSuite; 3] =
+        [KemSuite::Frodo640Shake, KemSuite::Frodo976Shake, KemSuite::Frodo1344Shake];
+
+    /// One-byte wire identifier.
+    pub const fn id(self) -> u8 {
+        match self {
+            KemSuite::Frodo640Shake => 0x01,
+            KemSuite::Frodo976Shake => 0x02,
+            KemSuite::Frodo1344Shake => 0x03,
+        }
+    }
+
+    /// The suite with wire identifier `id`, if any.
+    pub fn from_id(id: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    /// Canonical name, e.g. `"FrodoKEM-1344-SHAKE"`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            KemSuite::Frodo640Shake => "FrodoKEM-640-SHAKE",
+            KemSuite::Frodo976Shake => "FrodoKEM-976-SHAKE",
+            KemSuite::Frodo1344Shake => "FrodoKEM-1344-SHAKE",
+        }
+    }
+
+    /// The suite named `name` (canonical name, case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.trim();
+        Self::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(name))
+    }
+
+    /// NIST post-quantum security category.
+    pub const fn nist_level(self) -> u8 {
+        match self {
+            KemSuite::Frodo640Shake => 1,
+            KemSuite::Frodo976Shake => 3,
+            KemSuite::Frodo1344Shake => 5,
+        }
+    }
+
+    pub const fn public_key_size(self) -> usize {
+        match self {
+            KemSuite::Frodo640Shake => 9_616,
+            KemSuite::Frodo976Shake => 15_632,
+            KemSuite::Frodo1344Shake => 21_520,
+        }
+    }
+
+    pub const fn secret_key_size(self) -> usize {
+        match self {
+            KemSuite::Frodo640Shake => 19_888,
+            KemSuite::Frodo976Shake => 31_296,
+            KemSuite::Frodo1344Shake => 43_088,
+        }
+    }
+
+    pub const fn ciphertext_size(self) -> usize {
+        match self {
+            KemSuite::Frodo640Shake => 9_720,
+            KemSuite::Frodo976Shake => 15_744,
+            KemSuite::Frodo1344Shake => 21_632,
+        }
+    }
+
+    pub const fn shared_secret_size(self) -> usize {
+        match self {
+            KemSuite::Frodo640Shake => 16,
+            KemSuite::Frodo976Shake => 24,
+            KemSuite::Frodo1344Shake => 32,
+        }
+    }
+
+    /// Generate a keypair: `(public_key, secret_key)`.
+    pub fn keypair(self) -> (Vec<u8>, Vec<u8>) {
+        with_frodo!(self, m => {
+            let (pk, sk) = m::keypair();
+            (pk.as_bytes().to_vec(), sk.as_bytes().to_vec())
+        })
+    }
+
+    /// Encapsulate to `public_key`: `(ciphertext, raw_shared_secret)`. No
+    /// NAPQES key is derived; the caller binds its own context (pre-shared
+    /// key, transcript) into the derivation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if `public_key` is not a public key of this suite.
+    pub fn encapsulate(self, public_key: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        #[cfg(feature = "fips_gate")]
+        crate::self_test::require_post().map_err(|e| e.to_string())?;
+        with_frodo!(self, m => {
+            let pk = m::PublicKey::from_bytes(public_key)
+                .map_err(|_| format!("invalid {} public key", self.name()))?;
+            let (ss, ct) = m::encapsulate(&pk);
+            Ok((ct.as_bytes().to_vec(), ss.as_bytes().to_vec()))
+        })
+    }
+
+    /// Decapsulate `ciphertext` with `secret_key`: the raw shared secret.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if either input does not have this suite's size.
+    pub fn decapsulate(self, ciphertext: &[u8], secret_key: &[u8]) -> Result<Vec<u8>, String> {
+        #[cfg(feature = "fips_gate")]
+        crate::self_test::require_post().map_err(|e| e.to_string())?;
+        with_frodo!(self, m => {
+            let ct = m::Ciphertext::from_bytes(ciphertext)
+                .map_err(|_| format!("invalid {} ciphertext", self.name()))?;
+            let sk = m::SecretKey::from_bytes(secret_key)
+                .map_err(|_| format!("invalid {} secret key", self.name()))?;
+            Ok(m::decapsulate(&ct, &sk).as_bytes().to_vec())
+        })
+    }
+}
+
+impl std::fmt::Display for KemSuite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 /// [`decapsulate`] for the v8 format: returns the encapsulator's `NapqesKey`.
@@ -118,10 +291,10 @@ pub fn decapsulate_v8(ciphertext: &[u8], secret_key: &[u8]) -> Result<crate::Nap
     #[cfg(feature = "fips_gate")]
     crate::self_test::require_post().map_err(|e| e.to_string())?;
     let ct = Ciphertext::from_bytes(ciphertext)
-        .map_err(|_| "invalid FrodoKEM-640-AES ciphertext".to_string())?;
+        .map_err(|_| "invalid FrodoKEM-640-SHAKE ciphertext".to_string())?;
     let sk = SecretKey::from_bytes(secret_key)
-        .map_err(|_| "invalid FrodoKEM-640-AES secret key".to_string())?;
-    let ss = frodokem640aes::decapsulate(&ct, &sk);
+        .map_err(|_| "invalid FrodoKEM-640-SHAKE secret key".to_string())?;
+    let ss = frodokem640shake::decapsulate(&ct, &sk);
     derive_v8_key(ss.as_bytes())
 }
 
@@ -176,7 +349,7 @@ fn expand_seed_to_primes(seed: &[u8; 32]) -> Vec<u64> {
     primes
 }
 
-// ─── Hybrid key establishment: FrodoKEM-640-AES + X25519 ─────────────────────
+// ─── Hybrid key establishment: FrodoKEM-640-SHAKE + X25519 ─────────────────────
 //
 // ANSSI's post-quantum doctrine requires that a post-quantum mechanism be
 // *hybridised* with a well-understood classical one until the post-quantum
@@ -189,7 +362,7 @@ fn expand_seed_to_primes(seed: &[u8; 32]) -> Vec<u64> {
 // Byte-for-byte compatible with `napqes_kem.py`; pinned by
 // `test_derive_hybrid_cross_language_vector`.
 
-/// Wire sizes of the FrodoKEM-640-AES artefacts, used to split hybrid blobs.
+/// Wire sizes of the FrodoKEM-640-SHAKE artefacts, used to split hybrid blobs.
 pub const FRODO_PUBLIC_KEY_SIZE: usize = 9_616;
 pub const FRODO_SECRET_KEY_SIZE: usize = 19_888;
 pub const FRODO_CIPHERTEXT_SIZE: usize = 9_720;
@@ -207,6 +380,9 @@ pub const HYBRID_CIPHERTEXT_SIZE: usize = FRODO_CIPHERTEXT_SIZE + X25519_KEY_SIZ
 
 /// Domain separation for the hybrid derivation. Distinct from `HKDF_SALT` so a
 /// hybrid and a Frodo-only exchange can never derive the same key.
+// Frozen domain-separation label. It predates the move to FrodoKEM-640-SHAKE
+// and is kept byte-for-byte so the hybrid known-answer vectors stay stable;
+// it names no algorithm that is actually used.
 const HYBRID_HKDF_SALT: &[u8] = b"NAPQES-hybrid-FrodoKEM640AES-X25519-prime-key";
 const HYBRID_HKDF_INFO_PREFIX: &[u8] = b"v2";
 
@@ -262,13 +438,13 @@ pub fn derive_napqes_key_hybrid(
     Ok(expand_seed_to_primes(&seed))
 }
 
-/// Generate a hybrid FrodoKEM-640-AES + X25519 keypair.
+/// Generate a hybrid FrodoKEM-640-SHAKE + X25519 keypair.
 ///
 /// Returns `(public_key, secret_key)` where
 /// `public_key = pk_frodo(9 616) || pk_x25519(32)` and
 /// `secret_key = sk_frodo(19 888) || sk_x25519(32) || pk_frodo(9 616)`.
 pub fn keygen_hybrid() -> (Vec<u8>, Vec<u8>) {
-    let (pk_pq, sk_pq) = frodokem640aes::keypair();
+    let (pk_pq, sk_pq) = frodokem640shake::keypair();
     let sk_ec = StaticSecret::random_from_rng(OsRng);
     let pk_ec = X25519PublicKey::from(&sk_ec);
 
@@ -304,8 +480,8 @@ pub fn encapsulate_hybrid(public_key: &[u8]) -> Result<(Vec<u8>, Vec<u64>), Stri
     }
     let (pk_pq_bytes, pk_ec_static_bytes) = public_key.split_at(FRODO_PUBLIC_KEY_SIZE);
     let pk_pq = PublicKey::from_bytes(pk_pq_bytes)
-        .map_err(|_| "invalid FrodoKEM-640-AES public key".to_string())?;
-    let (ss_pq, ct_pq) = frodokem640aes::encapsulate(&pk_pq);
+        .map_err(|_| "invalid FrodoKEM-640-SHAKE public key".to_string())?;
+    let (ss_pq, ct_pq) = frodokem640shake::encapsulate(&pk_pq);
 
     let mut pk_ec_static_arr = [0u8; X25519_KEY_SIZE];
     pk_ec_static_arr.copy_from_slice(pk_ec_static_bytes);
@@ -357,10 +533,10 @@ pub fn decapsulate_hybrid(ciphertext: &[u8], secret_key: &[u8]) -> Result<Vec<u6
     let pk_pq_bytes = &secret_key[FRODO_SECRET_KEY_SIZE + X25519_KEY_SIZE..];
 
     let ct_pq = Ciphertext::from_bytes(ct_pq_bytes)
-        .map_err(|_| "invalid FrodoKEM-640-AES ciphertext".to_string())?;
+        .map_err(|_| "invalid FrodoKEM-640-SHAKE ciphertext".to_string())?;
     let sk_pq = SecretKey::from_bytes(sk_pq_bytes)
-        .map_err(|_| "invalid FrodoKEM-640-AES secret key".to_string())?;
-    let ss_pq = frodokem640aes::decapsulate(&ct_pq, &sk_pq);
+        .map_err(|_| "invalid FrodoKEM-640-SHAKE secret key".to_string())?;
+    let ss_pq = frodokem640shake::decapsulate(&ct_pq, &sk_pq);
 
     let mut sk_ec_arr = [0u8; X25519_KEY_SIZE];
     sk_ec_arr.copy_from_slice(sk_ec_bytes);
@@ -538,9 +714,9 @@ mod tests {
     fn test_key_sizes() {
         let (pk, sk) = keygen();
         let (ct, _) = encapsulate(&pk).expect("encapsulate");
-        assert_eq!(pk.len(), 9616);   // FrodoKEM-640-AES spec
-        assert_eq!(sk.len(), 19888);  // FrodoKEM-640-AES spec
-        assert_eq!(ct.len(), 9720);   // FrodoKEM-640-AES spec
+        assert_eq!(pk.len(), 9616);   // FrodoKEM-640-SHAKE spec
+        assert_eq!(sk.len(), 19888);  // FrodoKEM-640-SHAKE spec
+        assert_eq!(ct.len(), 9720);   // FrodoKEM-640-SHAKE spec
     }
 
     #[test]
@@ -562,6 +738,61 @@ mod tests {
         assert_eq!(key_a.sk(), key_b.sk());
         let msg = crate::encrypt_bytes_v8_key("frame", &key_a, b"").unwrap();
         assert_eq!(crate::decrypt_bytes_v8_key(&msg, &key_b, b"").unwrap(), "frame");
+    }
+
+    // ─── Parameter sets ──────────────────────────────────────────────────────
+
+    #[test]
+    fn test_suite_roundtrip_and_sizes() {
+        for suite in KemSuite::ALL {
+            let (pk, sk) = suite.keypair();
+            assert_eq!(pk.len(), suite.public_key_size(), "{}", suite);
+            assert_eq!(sk.len(), suite.secret_key_size(), "{}", suite);
+            let (ct, ss_a) = suite.encapsulate(&pk).expect("encapsulate");
+            assert_eq!(ct.len(), suite.ciphertext_size(), "{}", suite);
+            assert_eq!(ss_a.len(), suite.shared_secret_size(), "{}", suite);
+            assert_eq!(suite.decapsulate(&ct, &sk).expect("decapsulate"), ss_a, "{}", suite);
+        }
+    }
+
+    #[test]
+    fn test_suite_rejects_other_suites_inputs() {
+        let (pk640, sk640) = KemSuite::Frodo640Shake.keypair();
+        let (ct640, _) = KemSuite::Frodo640Shake.encapsulate(&pk640).unwrap();
+        for suite in [KemSuite::Frodo976Shake, KemSuite::Frodo1344Shake] {
+            assert!(suite.encapsulate(&pk640).is_err());
+            assert!(suite.decapsulate(&ct640, &sk640).is_err());
+        }
+    }
+
+    #[test]
+    fn test_suite_identifiers_and_names() {
+        let ids: HashSet<u8> = KemSuite::ALL.iter().map(|s| s.id()).collect();
+        assert_eq!(ids.len(), KemSuite::ALL.len(), "identifiers must be distinct");
+        for suite in KemSuite::ALL {
+            assert_eq!(KemSuite::from_id(suite.id()), Some(suite));
+            assert_eq!(KemSuite::from_name(suite.name()), Some(suite));
+            assert_eq!(KemSuite::from_name(&suite.name().to_lowercase()), Some(suite));
+        }
+        assert_eq!(KemSuite::from_id(0x00), None);
+        assert_eq!(KemSuite::from_name("FrodoKEM-1344-AES"), None);
+        // Pinned wire identifiers: changing one breaks interoperability.
+        assert_eq!(
+            KemSuite::ALL.map(|s| (s.id(), s.nist_level())),
+            [(0x01, 1), (0x02, 3), (0x03, 5)]
+        );
+    }
+
+    /// The 640 suite and the suite-less API are the same primitive.
+    #[test]
+    fn test_suite_640_matches_legacy_api() {
+        let s = KemSuite::Frodo640Shake;
+        assert_eq!(s.public_key_size(), FRODO_PUBLIC_KEY_SIZE);
+        assert_eq!(s.secret_key_size(), FRODO_SECRET_KEY_SIZE);
+        assert_eq!(s.ciphertext_size(), FRODO_CIPHERTEXT_SIZE);
+        let (pk, sk) = keygen();
+        let (ct, ss) = s.encapsulate(&pk).unwrap();
+        assert_eq!(decapsulate(&ct, &sk).unwrap(), derive_napqes_key(&ss));
     }
 
     #[test]
