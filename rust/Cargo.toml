@@ -41,6 +41,12 @@ fips_integrity = []
 # security model or proof in the paper and is outside the audited claims.
 # Off by default.
 experimental-stream = []
+# FIPS 140-3 builds: route every AEAD HMAC-SHA256 through the platform's
+# CAVP-validated provider (Windows CNG; OpenSSL 3.x FIPS provider elsewhere)
+# instead of the pure-Rust hmac/sha2 crates. Output is byte-identical; KAT-0
+# and KAT-4 check it at power-on. The KEM (outside the approved boundary)
+# keeps the Rust crates.
+fips_provider = ["dep:windows-sys", "dep:openssl", "dep:openssl-sys"]
 # Benchmark-only: disable SHA-NI so HMAC-SHA256 runs in portable software.
 soft_sha = ["sha2/force-soft"]
 # Exposes a v8 re-tag hook so cargo-fuzz can reach post-authentication paths.
@@ -83,6 +89,14 @@ syslog = "6"
 # is unchanged: it is the same SHA-256.
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[target.'cfg(not(windows))'.dependencies]
+# OpenSSL 3.x is required: the FIPS check calls EVP_default_properties_is_fips_enabled.
+openssl = { version = "0.10", optional = true }
+openssl-sys = { version = "0.9", optional = true }
 
 [dev-dependencies]
 dudect-bencher = "0.6"
