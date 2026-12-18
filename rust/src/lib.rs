@@ -51,32 +51,16 @@
 //! error. The v7 decryptors apply a relaxed policy once, after the tag has
 //! verified (CVF-V5-12, CVF-V5-16; see [`decrypt_bytes`]).
 
-// Native-only: these modules use C-backed FrodoKEM, sockets or the OT
-// gateway stack, none of which build for wasm32.
-#[cfg(not(target_arch = "wasm32"))]
 pub mod self_test;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod kem;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod gateway;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod kem_exchange;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod ot_frame;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod protocols;
-/// Portal-shield modules (HPKE export schedule, envelope); pure Rust, built
-/// on native and wasm32.
-pub mod shield;
-#[cfg(target_arch = "wasm32")]
-pub mod wasm;
 // CVF-V5-6: the unpublished `vale` module, its feature and the SPHINCS+
 // dependency it pulled into every build were removed from this crate.
 
 // CVF-29 + CVF-37 + CVF-41: validated + auto-wiped v8 key wrapper.
 mod key;
-#[cfg(feature = "fips_provider")]
-mod fips_provider;
 pub use key::{
     NapqesKey,
     encrypt_bytes_v8_key,
@@ -85,18 +69,13 @@ pub use key::{
 };
 #[cfg(test)]
 mod kat_cross_check;
-// Several one-block HMACs at once on CPUs that allow it (same values).
-mod hmac_lanes;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-#[cfg(not(feature = "fips_provider"))]
 use hmac::{Hmac, Mac};
 use key::Secret32;
 use rand::RngCore;
-#[cfg(not(feature = "fips_provider"))]
 use sha2::Sha256;
 
-#[cfg(not(feature = "fips_provider"))]
 type HmacSha256 = Hmac<Sha256>;
 
 pub const NONCE_SIZE: usize = 16;
@@ -120,17 +99,6 @@ fn check_v7_aad_len(aad_len: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Source of every nonce and key element the module generates.
-#[cfg(feature = "fips_provider")]
-fn module_rng() -> fips_provider::ProviderRng {
-    fips_provider::ProviderRng
-}
-
-#[cfg(not(feature = "fips_provider"))]
-fn module_rng() -> rand::rngs::ThreadRng {
-    rand::thread_rng()
-}
-
 // ─── CRNG conditional self-test ──────────────────────────────────────────────
 
 #[cfg(any(test, feature = "legacy-v7", feature = "experimental-stream"))]
@@ -141,7 +109,7 @@ static PREV_NONCE: std::sync::Mutex<Option<[u8; NONCE_SIZE]>> = std::sync::Mutex
 #[cfg(any(test, feature = "legacy-v7", feature = "experimental-stream"))]
 fn generate_nonce_with_crng_check() -> Result<[u8; NONCE_SIZE], String> {
     let mut nonce = [0u8; NONCE_SIZE];
-    module_rng().fill_bytes(&mut nonce);
+    rand::thread_rng().fill_bytes(&mut nonce);
     let mut prev = PREV_NONCE.lock().map_err(|_| "CRNG mutex poisoned".to_string())?;
     #[cfg(feature = "fault_injection")]
     if self_test::fault_injection::CRNG_STUCK.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -297,7 +265,7 @@ pub fn generate_prime_numbers(count: usize, min_val: u64, max_val: u64) -> Resul
             min_val, max_val
         ));
     }
-    let mut rng = module_rng();
+    let mut rng = rand::thread_rng();
     let dist = Uniform::new_inclusive(min_val, max_val);
     let max_attempts = (count.max(1) as u64).saturating_mul(KEYGEN_DRAWS_PER_PRIME);
     let mut primes: Vec<u64> = Vec::with_capacity(count);
@@ -347,35 +315,6 @@ fn key_bytes(key: &[u64]) -> crate::key::SecretBytes {
     crate::key::SecretBytes::new(out)
 }
 
-/// v7 HMAC key from a prime tuple, with the SP 800-131A key-length rules of
-/// FIPS builds: tag generation needs at least 112 bits; verification of
-/// archived ciphertexts (legacy use) accepts shorter keys but not an empty
-/// one, which a provider cannot key HMAC with (OpenSSL refuses it). The check
-/// depends only on the caller's key, so on decryption it reveals nothing
-/// about the ciphertext before the tag (CVF-V5-12).
-fn v7_key_bytes(key: &[u64], generate: bool) -> Result<crate::key::SecretBytes, String> {
-    let kb = key_bytes(key);
-    if cfg!(feature = "fips_provider") {
-        if kb.is_empty() {
-            return Err("Key must be a non-empty list of primes.".into());
-        }
-        if generate && kb.len() < 14 {
-            return Err(format!(
-                "Key of {} prime(s) ({} bits) is below the 112-bit HMAC key minimum for tag generation in FIPS builds.",
-                key.len(),
-                kb.len() * 8
-            ));
-        }
-    }
-    Ok(kb)
-}
-
-#[cfg(feature = "fips_provider")]
-fn hmac_digest(kb: &[u8], data: &[u8]) -> [u8; 32] {
-    fips_provider::hmac_sha256(kb, data)
-}
-
-#[cfg(not(feature = "fips_provider"))]
 fn hmac_digest(kb: &[u8], data: &[u8]) -> [u8; 32] {
     let mut mac = HmacSha256::new_from_slice(kb).expect("hmac");
     mac.update(data);
@@ -383,425 +322,6 @@ fn hmac_digest(kb: &[u8], data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&r);
     out
-}
-
-/// The keyed HMAC-SHA256 function every derivation in the schedule calls.
-///
-/// Raw key bytes absorb the key on each call. [`HmacKey`] absorbs it once and
-/// is what the v8 entry points use. Both return the same value for the same
-/// key and data, so the wire format does not depend on which one is used.
-pub(crate) trait Prf {
-    fn prf(&self, data: &[u8]) -> [u8; 32];
-
-    /// `out[j] = self.prf(&d.bytes())` for each `d = inputs[j]`.
-    ///
-    /// [`HmacKey`] computes several at once where the CPU allows it (see
-    /// `hmac_lanes`); the values are the same as one [`Prf::prf`] call each.
-    fn prf_batch(&self, inputs: &[DerivSpec], out: &mut [[u8; 32]]) {
-        assert_eq!(inputs.len(), out.len(), "prf_batch: inputs and out differ in length");
-        for (o, d) in out.iter_mut().zip(inputs) {
-            *o = self.prf(&d.bytes());
-        }
-    }
-
-    /// `self.prf` of the concatenation of `parts`, without building it.
-    fn prf_parts(&self, parts: &[&[u8]]) -> [u8; 32];
-
-    /// Whether [`Prf::prf_batch`] is faster than one [`Prf::prf`] call per
-    /// input. When it is not, callers derive values one at a time, in the
-    /// order the unbatched code did, so they pay no batching bookkeeping.
-    fn batches(&self) -> bool {
-        false
-    }
-}
-
-/// HMAC-SHA256 under the raw key `kb` of the concatenation of `parts`.
-fn hmac_digest_parts(kb: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(kb).expect("hmac");
-    for p in parts {
-        mac.update(p);
-    }
-    mac.finalize().into_bytes().into()
-}
-
-impl Prf for [u8] {
-    #[inline]
-    fn prf(&self, data: &[u8]) -> [u8; 32] { hmac_digest(self, data) }
-    fn prf_parts(&self, parts: &[&[u8]]) -> [u8; 32] { hmac_digest_parts(self, parts) }
-}
-
-impl<const N: usize> Prf for [u8; N] {
-    #[inline]
-    fn prf(&self, data: &[u8]) -> [u8; 32] { hmac_digest(self, data) }
-    fn prf_parts(&self, parts: &[&[u8]]) -> [u8; 32] { hmac_digest_parts(self, parts) }
-}
-
-impl Prf for Vec<u8> {
-    #[inline]
-    fn prf(&self, data: &[u8]) -> [u8; 32] { hmac_digest(self, data) }
-    fn prf_parts(&self, parts: &[&[u8]]) -> [u8; 32] { hmac_digest_parts(self, parts) }
-}
-
-impl Prf for crate::key::SecretBytes {
-    #[inline]
-    fn prf(&self, data: &[u8]) -> [u8; 32] { hmac_digest(self, data) }
-    fn prf_parts(&self, parts: &[&[u8]]) -> [u8; 32] { hmac_digest_parts(self, parts) }
-}
-
-/// HMAC-SHA256 key absorbed once into the validated provider; each PRF call
-/// duplicates the keyed provider context. Replaces the one-block shortcut of
-/// the pure-Rust variant, which runs SHA-256 outside the provider.
-#[cfg(feature = "fips_provider")]
-pub(crate) struct HmacKey(fips_provider::ProviderHmacKey);
-
-#[cfg(feature = "fips_provider")]
-impl HmacKey {
-    pub(crate) fn new(kb: &[u8]) -> Self {
-        Self(fips_provider::ProviderHmacKey::new(kb))
-    }
-}
-
-#[cfg(feature = "fips_provider")]
-impl Prf for HmacKey {
-    #[inline]
-    fn prf(&self, data: &[u8]) -> [u8; 32] { self.0.mac(data) }
-}
-
-/// HMAC-SHA256 with the key already absorbed.
-///
-/// A v8 message makes thousands of HMAC calls under one format subkey.
-/// Absorbing that key costs two SHA-256 compressions; this holds the result
-/// so each call clones it instead of repeating them.
-///
-/// Lifetime: one is built per encrypt or decrypt call, next to the `Secret32`
-/// holding `sk_fmt`, and dropped when that call returns. It is never stored
-/// in a key object, a static or a thread-local. The state it holds is
-/// equivalent to `sk_fmt` and, like the per-call `Hmac` values it replaces,
-/// is not wiped on drop: `hmac` 0.12 offers no zeroisation.
-#[cfg(not(feature = "fips_provider"))]
-pub(crate) struct HmacKey {
-    mac: HmacSha256,
-    /// SHA-256 states after absorbing the inner (ipad) and outer (opad) key blocks. Set when the
-    /// key is at most one block long, which the v8 format subkey always is (32 bytes).
-    pads: Option<([u32; 8], [u32; 8])>,
-}
-
-/// SHA-256 initial state (FIPS 180-4, 5.3.3).
-#[cfg(not(feature = "fips_provider"))]
-const SHA256_IV: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-];
-/// Longest message whose SHA-256 padding still fits in one 64-byte block.
-#[cfg(not(feature = "fips_provider"))]
-const ONE_BLOCK_MAX: usize = 55;
-
-#[cfg(not(feature = "fips_provider"))]
-impl HmacKey {
-    pub(crate) fn new(kb: &[u8]) -> Self {
-        let pads = if kb.len() <= 64 {
-            // RFC 2104: a key of at most one block is zero-padded to 64 bytes.
-            let mut ki = [0x36u8; 64];
-            let mut ko = [0x5cu8; 64];
-            for (j, b) in kb.iter().enumerate() {
-                ki[j] ^= b;
-                ko[j] ^= b;
-            }
-            let mut inner = SHA256_IV;
-            sha2::compress256(&mut inner, &[ki.into()]);
-            let mut outer = SHA256_IV;
-            sha2::compress256(&mut outer, &[ko.into()]);
-            for b in ki.iter_mut().chain(ko.iter_mut()) {
-                // Wipe the key-derived blocks; volatile so the writes are not optimised away.
-                unsafe { std::ptr::write_volatile(b, 0) };
-            }
-            Some((inner, outer))
-        } else {
-            None
-        };
-        Self { mac: HmacSha256::new_from_slice(kb).expect("hmac"), pads }
-    }
-}
-
-/// Write a SHA-256 state as its 32-byte big-endian digest.
-#[cfg(not(feature = "fips_provider"))]
-#[inline]
-fn sha256_state_bytes(st: &[u32; 8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for (j, w) in st.iter().enumerate() {
-        out[4 * j..4 * j + 4].copy_from_slice(&w.to_be_bytes());
-    }
-    out
-}
-
-/// The SHA-256 block of an inner HMAC hash whose key block is already absorbed:
-/// `data` (at most [`ONE_BLOCK_MAX`] bytes), the `0x80` byte, zeros, and the
-/// bit length of key block plus data.
-#[inline]
-fn inner_block(data: &[u8]) -> [u8; 64] {
-    let mut blk = [0u8; 64];
-    blk[..data.len()].copy_from_slice(data);
-    blk[data.len()] = 0x80;
-    blk[56..].copy_from_slice(&(((64 + data.len()) as u64) * 8).to_be_bytes());
-    blk
-}
-impl Prf for HmacKey {
-    fn prf_batch(&self, inputs: &[DerivSpec], out: &mut [[u8; 32]]) {
-        assert_eq!(inputs.len(), out.len(), "prf_batch: inputs and out differ in length");
-        if let Some((inner, outer)) = &self.pads {
-            if inputs.len() >= 2
-                && hmac_lanes::available()
-                && inputs.iter().all(|d| d.len() <= ONE_BLOCK_MAX)
-            {
-                for (ins, outs) in inputs.chunks(hmac_lanes::MAX_LANES).zip(out.chunks_mut(hmac_lanes::MAX_LANES)) {
-                    let mut blocks = [[0u8; 64]; hmac_lanes::MAX_LANES];
-                    for (b, d) in blocks.iter_mut().zip(ins) {
-                        *b = d.inner_block();
-                    }
-                    let done = hmac_lanes::one_block_hmacs(inner, outer, &blocks[..ins.len()], outs);
-                    debug_assert!(done, "hmac_lanes::available() was true");
-                    if !done {
-                        for (o, d) in outs.iter_mut().zip(ins) {
-                            *o = self.prf(&d.bytes());
-                        }
-                    }
-                }
-                return;
-            }
-        }
-        for (o, d) in out.iter_mut().zip(inputs) {
-            *o = self.prf(&d.bytes());
-        }
-    }
-
-    fn prf_parts(&self, parts: &[&[u8]]) -> [u8; 32] {
-        let mut mac = self.mac.clone();
-        for p in parts {
-            mac.update(p);
-        }
-        mac.finalize().into_bytes().into()
-    }
-
-    #[inline]
-    fn batches(&self) -> bool {
-        self.pads.is_some() && hmac_lanes::available()
-    }
-
-    #[inline]
-    fn prf(&self, data: &[u8]) -> [u8; 32] {
-        if let (Some((inner, outer)), true) = (self.pads, data.len() <= ONE_BLOCK_MAX) {
-            // HMAC(k, m) = H((k ^ opad) || H((k ^ ipad) || m)). The key blocks are already
-            // absorbed, so each hash is one more compression of one padded block.
-            let blk = inner_block(data);
-            let mut st = inner;
-            sha2::compress256(&mut st, &[blk.into()]);
-
-            let mut ob = [0u8; 64];
-            ob[..32].copy_from_slice(&sha256_state_bytes(&st));
-            ob[32] = 0x80;
-            ob[56..].copy_from_slice(&((64u64 + 32) * 8).to_be_bytes());
-            let mut st = outer;
-            sha2::compress256(&mut st, &[ob.into()]);
-            return sha256_state_bytes(&st);
-        }
-        let mut mac = self.mac.clone();
-        mac.update(data);
-        let r = mac.finalize().into_bytes();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&r);
-        out
-    }
-}
-
-/// A derivation input `tag || nonce || counter`, kept on the stack when it fits (it always does
-/// for the 16-byte nonce) and on the heap otherwise, so no input length can make it panic.
-enum DerivInput {
-    Stack([u8; 48], usize),
-    Heap(Vec<u8>),
-}
-
-impl std::ops::Deref for DerivInput {
-    type Target = [u8];
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        match self {
-            DerivInput::Stack(b, n) => &b[..*n],
-            DerivInput::Heap(v) => v,
-        }
-    }
-}
-
-#[inline]
-fn deriv_input(tag: u8, nonce: &[u8], tail: &[u8]) -> DerivInput {
-    let n = 1 + nonce.len() + tail.len();
-    if n > 48 {
-        let mut v = Vec::with_capacity(n);
-        v.push(tag);
-        v.extend_from_slice(nonce);
-        v.extend_from_slice(tail);
-        return DerivInput::Heap(v);
-    }
-    let mut b = [0u8; 48];
-    b[0] = tag;
-    b[1..1 + nonce.len()].copy_from_slice(nonce);
-    b[1 + nonce.len()..n].copy_from_slice(tail);
-    DerivInput::Stack(b, n)
-}
-
-/// A derivation input `tag || nonce || be(counter)` described rather than
-/// built, so a batch of them costs no allocation. `width` is 5 for the
-/// position and index counters (domains `0x00`, `0x01`, `0x04`, `0x05`) and 4
-/// for the padding and keystream counters (domains `0x06`, `0x07`).
-#[derive(Clone, Copy)]
-pub(crate) struct DerivSpec<'a> {
-    tag: u8,
-    nonce: &'a [u8],
-    counter: u64,
-    width: u8,
-}
-
-impl<'a> DerivSpec<'a> {
-    #[inline]
-    fn new(tag: u8, nonce: &'a [u8], counter: u64, width: u8) -> Self {
-        debug_assert!(width == 4 || width == 5);
-        Self { tag, nonce, counter, width }
-    }
-
-    /// Length of `bytes()`.
-    #[inline]
-    fn len(&self) -> usize {
-        1 + self.nonce.len() + self.width as usize
-    }
-
-    /// [`inner_block`] of `bytes()`, written directly. Requires
-    /// `self.len() <= ONE_BLOCK_MAX`.
-    #[inline]
-    fn inner_block(&self) -> [u8; 64] {
-        let n = self.len();
-        debug_assert!(n <= ONE_BLOCK_MAX);
-        // Same range checks as `be5` and the `as u32` casts in `bytes()`.
-        debug_assert!(self.counter < 1u64 << (8 * self.width as u32), "derivation counter exceeds its field");
-        let mut blk = [0u8; 64];
-        blk[0] = self.tag;
-        blk[1..1 + self.nonce.len()].copy_from_slice(self.nonce);
-        let ctr = self.counter.to_be_bytes();
-        blk[1 + self.nonce.len()..n].copy_from_slice(&ctr[8 - self.width as usize..]);
-        blk[n] = 0x80;
-        blk[56..].copy_from_slice(&(((64 + n) as u64) * 8).to_be_bytes());
-        blk
-    }
-
-    /// The bytes the scalar functions (`derive_addend`, `pad_to_block`, ...)
-    /// pass to [`Prf::prf`] for the same derivation.
-    #[inline]
-    fn bytes(&self) -> DerivInput {
-        if self.width == 5 {
-            deriv_input(self.tag, self.nonce, &be5(self.counter))
-        } else {
-            debug_assert!(self.counter <= u64::from(u32::MAX));
-            deriv_input(self.tag, self.nonce, &(self.counter as u32).to_be_bytes())
-        }
-    }
-}
-
-/// The values `prf(tag || nonce || be(counter))` for increasing counters,
-/// computed [`hmac_lanes::MAX_LANES`] at a time.
-struct PrfSeq<'a, P: Prf + ?Sized> {
-    kb: &'a P,
-    nonce: &'a [u8],
-    tag: u8,
-    width: u8,
-    /// `kb.batches()`; when false every value is derived on its own.
-    batching: bool,
-    /// Counter of `buf[0]`, and how many entries of `buf` are valid.
-    start: u64,
-    len: usize,
-    buf: [[u8; 32]; hmac_lanes::MAX_LANES],
-}
-
-impl<'a, P: Prf + ?Sized> PrfSeq<'a, P> {
-    fn new(kb: &'a P, nonce: &'a [u8], tag: u8, width: u8) -> Self {
-        Self { kb, nonce, tag, width, batching: kb.batches(), start: 0, len: 0, buf: [[0u8; 32]; hmac_lanes::MAX_LANES] }
-    }
-
-    /// The value for `counter`, which must be below `end`. When it is not
-    /// already computed, the values for `counter .. min(counter + MAX_LANES, end)`
-    /// are computed together; callers pass as `end` a bound on the counters
-    /// they can go on to request, so no value at or beyond it is computed.
-    #[inline]
-    fn get(&mut self, counter: u64, end: u64) -> [u8; 32] {
-        debug_assert!(counter < end);
-        if !self.batching {
-            return self.kb.prf(&DerivSpec::new(self.tag, self.nonce, counter, self.width).bytes());
-        }
-        if counter < self.start || counter - self.start >= self.len as u64 {
-            let n = (end - counter).min(hmac_lanes::MAX_LANES as u64) as usize;
-            let mut specs = [DerivSpec::new(self.tag, self.nonce, counter, self.width); hmac_lanes::MAX_LANES];
-            for (i, s) in specs.iter_mut().enumerate().take(n) {
-                s.counter = counter + i as u64;
-            }
-            self.kb.prf_batch(&specs[..n], &mut self.buf[..n]);
-            self.start = counter;
-            self.len = n;
-        }
-        self.buf[(counter - self.start) as usize]
-    }
-}
-
-impl<P: Prf + ?Sized> Drop for PrfSeq<'_, P> {
-    fn drop(&mut self) {
-        // The buffer holds derivation outputs (keystream blocks, addends).
-        // Volatile so the writes are not optimised away.
-        for b in self.buf.iter_mut().flat_map(|x| x.iter_mut()) {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-    }
-}
-
-/// Noise positions whose token waits on two derivations (domains `0x04` and
-/// `0x05`), filled in [`hmac_lanes::MAX_LANES`] positions at a time.
-struct PendingNoise {
-    pos: [u64; hmac_lanes::MAX_LANES],
-    k: [u64; hmac_lanes::MAX_LANES],
-    n: usize,
-}
-
-impl PendingNoise {
-    fn new() -> Self {
-        Self { pos: [0; hmac_lanes::MAX_LANES], k: [0; hmac_lanes::MAX_LANES], n: 0 }
-    }
-
-    /// Queue the noise token at `ct_pos` (already a slot of `cypher`) under
-    /// key element `k`.
-    #[inline]
-    fn push(&mut self, cypher: &mut [u64], kb: &(impl Prf + ?Sized), nonce: &[u8], ct_pos: u64, k: u64) {
-        self.pos[self.n] = ct_pos;
-        self.k[self.n] = k;
-        self.n += 1;
-        if self.n == hmac_lanes::MAX_LANES {
-            self.flush(cypher, kb, nonce);
-        }
-    }
-
-    /// Write every queued token: `noise_char * k + noise_addend`, as
-    /// [`noise_token`] computes it.
-    fn flush(&mut self, cypher: &mut [u64], kb: &(impl Prf + ?Sized), nonce: &[u8]) {
-        let n = self.n;
-        if n == 0 {
-            return;
-        }
-        let mut specs = [DerivSpec::new(0x04, nonce, 0, 5); 2 * hmac_lanes::MAX_LANES];
-        for j in 0..n {
-            specs[j] = DerivSpec::new(0x04, nonce, self.pos[j], 5);
-            specs[n + j] = DerivSpec::new(0x05, nonce, self.pos[j], 5);
-        }
-        let mut d = [[0u8; 32]; 2 * hmac_lanes::MAX_LANES];
-        kb.prf_batch(&specs[..2 * n], &mut d[..2 * n]);
-        for j in 0..n {
-            let k = self.k[j];
-            cypher[self.pos[j] as usize] = noise_char_from(&d[j]) * k + addend_from(&d[n + j], k);
-        }
-        self.n = 0;
-    }
 }
 
 fn be5(n: u64) -> [u8; 5] {
@@ -855,65 +375,62 @@ fn u32_from_be4(b: &[u8]) -> u32 {
 
 const TWO_POW_64: f64 = 18446744073709551616.0_f64;
 
-fn is_noise_pos(kb: &(impl Prf + ?Sized), nonce: &[u8], ct_pos: u64, noise_p: f64) -> bool {
-    let buf = deriv_input(0x00, nonce, &be5(ct_pos));
-    let d = kb.prf(&buf);
+fn is_noise_pos(kb: &[u8], nonce: &[u8], ct_pos: u64, noise_p: f64) -> bool {
+    let mut buf = Vec::with_capacity(1 + nonce.len() + 5);
+    buf.push(0x00);
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(&be5(ct_pos));
+    let d = hmac_digest(kb, &buf);
     let v = u64_from_be8(&d[..8]) as f64 / TWO_POW_64;
     v < noise_p
 }
 
-/// Addend in `[1, key_element - 1]` from a derivation output (domains `0x01`
-/// and `0x05`).
-#[inline]
-fn addend_from(d: &[u8; 32], key_element: u64) -> u64 {
+fn derive_addend(kb: &[u8], nonce: &[u8], real_idx: u64, key_element: u64) -> u64 {
+    let mut buf = Vec::with_capacity(1 + nonce.len() + 5);
+    buf.push(0x01);
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(&be5(real_idx));
+    let d = hmac_digest(kb, &buf);
     // CVF-16: `key_element >= MIN_KEY_PRIME >= 2` after validate_key, so
     // `key_element - 1 >= 1` and the modulus is well defined. The debug
     // assertion guards against a caller that skipped validation.
     debug_assert!(
         key_element >= 2,
-        "addend derived with key_element < 2; validate_key was skipped (CVF-16)"
+        "derive_addend called with key_element < 2; validate_key was skipped (CVF-16)"
     );
     (u32_from_be4(&d[..4]) as u64 % (key_element - 1)) + 1
 }
 
-/// Noise codepoint in `[32, 127]` from a derivation output (domain `0x04`).
-#[inline]
-fn noise_char_from(d: &[u8; 32]) -> u64 {
+fn derive_noise_char(kb: &[u8], nonce: &[u8], ct_pos: u64) -> u64 {
+    let mut buf = Vec::with_capacity(1 + nonce.len() + 5);
+    buf.push(0x04);
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(&be5(ct_pos));
+    let d = hmac_digest(kb, &buf);
     // CVF-42: named constants replace the bare `% 96) + 32` literal.
     (u32_from_be4(&d[..4]) as u64 % NOISE_ALPHABET) + ASCII_PRINTABLE_BASE
 }
 
-/// Padding codepoint in `[32, 126]` from a derivation output (domain `0x06`).
-#[inline]
-fn pad_char_from(d: &[u8; 32]) -> u32 {
-    // CVF-42: named constants replace bare `% 95) + 32` literal.
-    ((u32_from_be4(&d[..4]) as u64 % PAD_ALPHABET) + ASCII_PRINTABLE_BASE) as u32
+fn derive_noise_token_addend(kb: &[u8], nonce: &[u8], ct_pos: u64, key_element: u64) -> u64 {
+    let mut buf = Vec::with_capacity(1 + nonce.len() + 5);
+    buf.push(0x05);
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(&be5(ct_pos));
+    let d = hmac_digest(kb, &buf);
+    // CVF-16: same invariant as derive_addend — validate_key enforces
+    // key_element >= MIN_KEY_PRIME so key_element - 1 is well defined.
+    debug_assert!(
+        key_element >= 2,
+        "derive_noise_token_addend called with key_element < 2; validate_key was skipped (CVF-16)"
+    );
+    (u32_from_be4(&d[..4]) as u64 % (key_element - 1)) + 1
 }
 
-/// v8 noise decision from a derivation output (domain `0x00`).
-#[inline]
-fn noise_bit_v8(d: &[u8; 32], theta: u64) -> bool {
-    u64_from_be8(&d[..8]) < theta
-}
-
-fn derive_addend(kb: &(impl Prf + ?Sized), nonce: &[u8], real_idx: u64, key_element: u64) -> u64 {
-    let buf = deriv_input(0x01, nonce, &be5(real_idx));
-    addend_from(&kb.prf(&buf), key_element)
-}
-
-fn derive_noise_char(kb: &(impl Prf + ?Sized), nonce: &[u8], ct_pos: u64) -> u64 {
-    let buf = deriv_input(0x04, nonce, &be5(ct_pos));
-    noise_char_from(&kb.prf(&buf))
-}
-
-fn derive_noise_token_addend(kb: &(impl Prf + ?Sized), nonce: &[u8], ct_pos: u64, key_element: u64) -> u64 {
-    let buf = deriv_input(0x05, nonce, &be5(ct_pos));
-    addend_from(&kb.prf(&buf), key_element)
-}
-
-fn derive_noise_p(kb: &(impl Prf + ?Sized), nonce: &[u8]) -> f64 {
-    let buf = deriv_input(0x02, nonce, &[]);
-    let d = kb.prf(&buf);
+fn derive_noise_p(kb: &[u8], nonce: &[u8]) -> f64 {
+    let mut buf = Vec::with_capacity(1 + nonce.len());
+    buf.push(0x02);
+    buf.extend_from_slice(nonce);
+    let d = hmac_digest(kb, &buf);
     let t = u64_from_be8(&d[..8]) as f64 / TWO_POW_64;
     // CVF-42: named constants replace bare 0.75/0.99 literals; CVF-30 flags
     // that the v7 float path is retained only for backward compatibility.
@@ -1019,18 +536,23 @@ fn validate_key(key: &[u64]) -> Result<(), String> {
 /// IEEE-754 form only conditionally reproducible across languages and
 /// platforms. The legacy v7 path keeps [`derive_noise_p`] and stays
 /// byte-compatible.
-fn derive_noise_threshold_v8(kb: &(impl Prf + ?Sized), nonce: &[u8]) -> u64 {
-    let buf = deriv_input(0x02, nonce, &[]);
-    let d = kb.prf(&buf);
+fn derive_noise_threshold_v8(kb: &[u8], nonce: &[u8]) -> u64 {
+    let mut buf = Vec::with_capacity(1 + nonce.len());
+    buf.push(0x02);
+    buf.extend_from_slice(nonce);
+    let d = hmac_digest(kb, &buf);
     let tau = u64_from_be8(&d[..8]) as u128;
     THETA_MIN + ((tau * (THETA_MAX - THETA_MIN) as u128) >> 64) as u64
 }
 
 /// Integer-arithmetic counterpart of [`is_noise_pos`] for v8.
-#[cfg(any(test, feature = "experimental-stream"))]
-fn is_noise_pos_v8(kb: &(impl Prf + ?Sized), nonce: &[u8], ct_pos: u64, theta: u64) -> bool {
-    let buf = deriv_input(0x00, nonce, &be5(ct_pos));
-    noise_bit_v8(&kb.prf(&buf), theta)
+fn is_noise_pos_v8(kb: &[u8], nonce: &[u8], ct_pos: u64, theta: u64) -> bool {
+    let mut buf = Vec::with_capacity(1 + nonce.len() + 5);
+    buf.push(0x00);
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(&be5(ct_pos));
+    let d = hmac_digest(kb, &buf);
+    u64_from_be8(&d[..8]) < theta
 }
 
 // CVF2 fix: unified domain-first layout `d || N || ctx` shared by every
@@ -1040,11 +562,16 @@ fn is_noise_pos_v8(kb: &(impl Prf + ?Sized), nonce: &[u8], ct_pos: u64, theta: u
 //
 // `aad_len_width` is 8 for v8 block mode (third-round audit finding CVF1)
 // and 4 for the legacy v7 format, which stays byte-compatible.
-fn compute_auth_tag(kb: &(impl Prf + ?Sized), aad: &[u8], payload: &[u8], aad_len_width: usize) -> [u8; 32] {
+fn compute_auth_tag(kb: &[u8], aad: &[u8], payload: &[u8], aad_len_width: usize) -> [u8; 32] {
     let (nonce, masked_blob) = payload.split_at(NONCE_SIZE);
-    // The MAC input `0x03 || nonce || be(len(aad)) || aad || masked_blob` is
-    // fed in parts rather than copied into one buffer the size of the payload.
-    kb.prf_parts(&[&[0x03], nonce, &be_len_prefix(aad.len(), aad_len_width), aad, masked_blob])
+    let mut buf =
+        Vec::with_capacity(1 + nonce.len() + aad_len_width + aad.len() + masked_blob.len());
+    buf.push(0x03);
+    buf.extend_from_slice(nonce);
+    buf.extend_from_slice(&be_len_prefix(aad.len(), aad_len_width));
+    buf.extend_from_slice(aad);
+    buf.extend_from_slice(masked_blob);
+    hmac_digest(kb, &buf)
 }
 
 // ─── Padding ─────────────────────────────────────────────────────────────────
@@ -1176,7 +703,7 @@ impl PadProfile {
 
 /// HMAC-derived padding — domain byte 0x06 (matches Python `_pad_message`).
 /// Each padding codepoint is in [32, 126], matching the reference exactly.
-fn pad_message(msg: &[u32], kb: &(impl Prf + ?Sized), nonce: &[u8]) -> Vec<u32> {
+fn pad_message(msg: &[u32], kb: &[u8], nonce: &[u8]) -> Vec<u32> {
     let n = msg.len();
     // CVF-34: public entry points check MAX_PLAINTEXT_CODEPOINTS and return
     // `Err`; this is the release-mode backstop for internal callers.
@@ -1186,7 +713,7 @@ fn pad_message(msg: &[u32], kb: &(impl Prf + ?Sized), nonce: &[u8]) -> Vec<u32> 
 
 /// Padding body shared by every profile; `block_size` must exceed `msg.len()`,
 /// which [`PadProfile::block_size`] guarantees for the profiles it accepts.
-fn pad_to_block(msg: &[u32], kb: &(impl Prf + ?Sized), nonce: &[u8], block_size: usize) -> Vec<u32> {
+fn pad_to_block(msg: &[u32], kb: &[u8], nonce: &[u8], block_size: usize) -> Vec<u32> {
     let n = msg.len();
     // CVF-31: a release build must never reach `block_size - n` with block_size <= n.
     assert!(block_size > n, "padding block must exceed the message");
@@ -1195,10 +722,14 @@ fn pad_to_block(msg: &[u32], kb: &(impl Prf + ?Sized), nonce: &[u8], block_size:
     out.push(((n >> 8) & 0xFF) as u32);
     out.push((n & 0xFF) as u32);
     out.extend_from_slice(msg);
-    // Padding codepoint i is HMAC(kb, 0x06 || nonce || uint32_be(i)), in [32, 126].
-    let mut pad = PrfSeq::new(kb, nonce, 0x06, 4);
-    for i in 0..pad_len as u64 {
-        out.push(pad_char_from(&pad.get(i, pad_len as u64)));
+    for i in 0..pad_len {
+        let mut buf = Vec::with_capacity(1 + nonce.len() + 4);
+        buf.push(0x06);
+        buf.extend_from_slice(nonce);
+        buf.extend_from_slice(&(i as u32).to_be_bytes());
+        let d = hmac_digest(kb, &buf);
+        // CVF-42: named constants replace bare `% 95) + 32` literal.
+        out.push(((u32_from_be4(&d[..4]) as u64 % PAD_ALPHABET) + ASCII_PRINTABLE_BASE) as u32); // [32, 126]
     }
     out
 }
@@ -1212,68 +743,19 @@ fn pad_to_block(msg: &[u32], kb: &(impl Prf + ?Sized), nonce: &[u8], block_size:
 /// is what makes the ciphertext bytes look uniform. (CVF-V5-22: the earlier
 /// LEB128 continuation-bit justification referred to a format that no longer
 /// exists; the function name keeps its historical `varint_` prefix.)
-fn varint_keystream(kb: &(impl Prf + ?Sized), nonce: &[u8], length: usize) -> Vec<u8> {
-    let blocks = length.div_ceil(32) as u64;
-    assert!(blocks <= u64::from(u32::MAX) + 1, "keystream block counter exceeds 32 bits");
+fn varint_keystream(kb: &[u8], nonce: &[u8], length: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(length + 32);
-    let mut ks = PrfSeq::new(kb, nonce, 0x07, 4);
-    for block in 0..blocks {
-        out.extend_from_slice(&ks.get(block, blocks));
+    let mut block: u32 = 0;
+    while out.len() < length {
+        let mut buf = Vec::with_capacity(1 + nonce.len() + 4);
+        buf.push(0x07);
+        buf.extend_from_slice(nonce);
+        buf.extend_from_slice(&block.to_be_bytes());
+        out.extend_from_slice(&hmac_digest(kb, &buf));
+        block += 1;
     }
     out.truncate(length);
     out
-}
-
-/// Append `token_i XOR keystream` to `out` for every token, as
-/// `fixed_encode_tokens` followed by an XOR with `varint_keystream` would,
-/// without materialising the blob or the keystream.
-fn mask_tokens_into(out: &mut Vec<u8>, tokens: &[u64], kb: &(impl Prf + ?Sized), nonce: &[u8]) {
-    const PER_BLOCK: usize = 32 / TOKEN_WIDTH;
-    let blocks = tokens.len().div_ceil(PER_BLOCK) as u64;
-    assert!(blocks <= u64::from(u32::MAX) + 1, "keystream block counter exceeds 32 bits");
-    let start = out.len();
-    out.resize(start + tokens.len() * TOKEN_WIDTH, 0);
-    let mut ks = PrfSeq::new(kb, nonce, 0x07, 4);
-    for (b, (group, dst)) in tokens.chunks(PER_BLOCK).zip(out[start..].chunks_mut(32)).enumerate() {
-        let k = ks.get(b as u64, blocks);
-        for (i, (&t, d)) in group.iter().zip(dst.chunks_exact_mut(TOKEN_WIDTH)).enumerate() {
-            // be64(t) XOR k[8i..8i+8] == be64(t XOR be64^-1(k[8i..8i+8])).
-            d.copy_from_slice(&(t ^ u64_from_be8(&k[i * TOKEN_WIDTH..])).to_be_bytes());
-        }
-    }
-}
-
-/// The token stream of a v8 block ciphertext, unmasked on demand.
-///
-/// Token `t` is `be64(masked[8t..8t + 8]) XOR keystream[8t..8t + 8]`; keystream
-/// block `b` covers tokens `4b..4b + 4` and is derived only when one of them
-/// is read. Decryption stops reading at the last real token, so the filler
-/// that tops every ciphertext up to its fixed length is never unmasked.
-struct MaskedTokens<'a, P: Prf + ?Sized> {
-    masked: &'a [u8],
-    ks: PrfSeq<'a, P>,
-    blocks: u64,
-}
-
-impl<'a, P: Prf + ?Sized> MaskedTokens<'a, P> {
-    /// `masked.len()` must be a multiple of [`TOKEN_WIDTH`].
-    fn new(kb: &'a P, nonce: &'a [u8], masked: &'a [u8]) -> Self {
-        debug_assert_eq!(masked.len() % TOKEN_WIDTH, 0);
-        Self { masked, ks: PrfSeq::new(kb, nonce, 0x07, 4), blocks: masked.len().div_ceil(32) as u64 }
-    }
-
-    fn len(&self) -> u64 {
-        (self.masked.len() / TOKEN_WIDTH) as u64
-    }
-
-    /// Token `t < self.len()`.
-    #[inline]
-    fn get(&mut self, t: u64) -> u64 {
-        let k = self.ks.get(t / 4, self.blocks);
-        let off = (t % 4) as usize * TOKEN_WIDTH;
-        let at = t as usize * TOKEN_WIDTH;
-        u64_from_be8(&self.masked[at..at + TOKEN_WIDTH]) ^ u64_from_be8(&k[off..])
-    }
 }
 
 /// Recover the original message from a padded codepoint buffer.
@@ -1350,8 +832,8 @@ pub fn encrypt(message: &[u32], key: &[u64]) -> Result<([u8; NONCE_SIZE], Vec<u6
         ));
     }
     validate_key(key)?;
-    let kb = v7_key_bytes(key, true)?;
     let nonce = generate_nonce_with_crng_check()?;
+    let kb = key_bytes(key);
     let noise_p = derive_noise_p(&kb, &nonce);
     let padded = pad_message(message, &kb, &nonce);
     let cypher = emit_tokens_v7(&padded, &kb, &nonce, noise_p, key)?;
@@ -1366,7 +848,7 @@ fn decrypt_core(
     nonce: &[u8],
     cypher: &[u64],
     key: &[u64],
-    kb: &(impl Prf + ?Sized),
+    kb: &[u8],
 ) -> Result<Vec<u32>, String> {
     let noise_p = derive_noise_p(kb, nonce);
     let kk = key.len() as u64;
@@ -1450,7 +932,7 @@ pub fn decrypt(nonce: &[u8], cypher: &[u64], key: &[u64]) -> Result<Vec<u32>, St
     #[cfg(feature = "fips_gate")]
     self_test::require_post().map_err(|e| e.to_string())?;
     validate_key_v7_decrypt(key)?; // CVF-V5-16
-    let kb = v7_key_bytes(key, false)?;
+    let kb = key_bytes(key);
     decrypt_core(nonce, cypher, key, &kb)
 }
 
@@ -1463,14 +945,9 @@ pub fn decrypt(nonce: &[u8], cypher: &[u64], key: &[u64]) -> Result<Vec<u32>, St
 /// exactly `real_count * (MAX_NOISE_RUN + 1)` tokens — and stops as soon as
 /// that many real tokens have been extracted, discarding any trailing
 /// filler tokens rather than feeding them through the noise/real decision.
-fn decrypt_core_v8<P: Prf + ?Sized>(
-    nonce: &[u8],
-    cypher: &mut MaskedTokens<'_, P>,
-    key: &[u64],
-    kb: &P,
-) -> Result<Vec<u32>, String> {
+fn decrypt_core_v8(nonce: &[u8], cypher: &[u64], key: &[u64], kb: &[u8]) -> Result<Vec<u32>, String> {
     let ceiling_unit = MAX_NOISE_RUN + 1;
-    let n_tokens = cypher.len();
+    let n_tokens = cypher.len() as u64;
     if n_tokens % ceiling_unit != 0 {
         return Err(
             "Malformed v8 ciphertext: token count is not a multiple of the padding ceiling; \
@@ -1507,20 +984,11 @@ fn decrypt_core_v8<P: Prf + ?Sized>(
     let mut padded: Vec<u32> = Vec::new();
     let mut real_idx: u64 = 0;
     let mut ct_pos: u64 = 0;
-    // Noise decisions and addends are derived several at a time. A noise run
-    // starting at `ct_pos` is decided only at positions below
-    // `ct_pos + MAX_NOISE_RUN` (the run cap) and below `n_tokens`; any of those
-    // positions past this run's real token is one a later run decides, so no
-    // decision is derived that the one-at-a-time loop would not derive, except
-    // past the last real token.
-    let mut noise_sel = PrfSeq::new(kb, nonce, 0x00, 5);
-    let mut addends = PrfSeq::new(kb, nonce, 0x01, 5);
     while real_idx < real_count {
         let mut noise_run: u64 = 0;
-        let run_end = (ct_pos + MAX_NOISE_RUN).min(n_tokens);
         while noise_run < MAX_NOISE_RUN
             && ct_pos < n_tokens
-            && noise_bit_v8(&noise_sel.get(ct_pos, run_end), noise_theta)
+            && is_noise_pos_v8(kb, nonce, ct_pos, noise_theta)
         {
             ct_pos += 1;
             noise_run += 1;
@@ -1538,8 +1006,8 @@ fn decrypt_core_v8<P: Prf + ?Sized>(
             ));
         }
         let k = key[(real_idx % kk) as usize];
-        let addend = addend_from(&addends.get(real_idx, real_count), k);
-        let token = cypher.get(ct_pos);
+        let addend = derive_addend(kb, nonce, real_idx, k);
+        let token = cypher[ct_pos as usize];
         // A genuine real token is exactly c * k + addend with addend in
         // [1, k - 1]. Checking that explicitly, rather than subtracting and
         // dividing, keeps the three ports in lock-step: the bare subtraction
@@ -1646,7 +1114,7 @@ fn fixed_encode_tokens(tokens: &[u64]) -> Vec<u8> {
 /// changes a ciphertext a v7 decryptor could have to read.
 fn emit_tokens_v7(
     padded: &[u32],
-    kb: &(impl Prf + ?Sized),
+    kb: &[u8],
     nonce: &[u8],
     noise_p: f64,
     key: &[u64],
@@ -1789,7 +1257,7 @@ fn seal_v7(
     nonce: &[u8; NONCE_SIZE],
     aad: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let kb = v7_key_bytes(key, true)?;
+    let kb = key_bytes(key);
     let noise_p = derive_noise_p(&kb, nonce);
     let padded = pad_message(codepoints, &kb, nonce);
     let cypher = emit_tokens_v7(&padded, &kb, nonce, noise_p, key)?;
@@ -1819,7 +1287,7 @@ fn open_v7(ciphertext: &[u8], key: &[u64], aad: &[u8]) -> Result<Vec<u32>, Strin
             NONCE_SIZE + TAG_SIZE
         ));
     }
-    let kb = v7_key_bytes(key, false)?;
+    let kb = key_bytes(key);
     let split = ciphertext.len() - TAG_SIZE;
     let payload = &ciphertext[..split];
     let recv_tag = &ciphertext[split..];
@@ -2182,7 +1650,7 @@ pub fn generate_v8_key(
     }
     let primes = generate_prime_numbers(count, min_val, max_val)?;
     let mut sk = [0u8; SK_SIZE];
-    module_rng().fill_bytes(&mut sk);
+    rand::thread_rng().fill_bytes(&mut sk);
     Ok((primes, sk))
 }
 
@@ -2193,10 +1661,13 @@ pub fn generate_v8_key(
 /// the same ciphertext), which is the standard MRAE trade-off. Encrypting
 /// any *different* `(aad, message)` pair produces a nonce that collides
 /// with a previous one only with HMAC-SHA256-collision probability.
-fn synthetic_nonce(sk_fmt: &(impl Prf + ?Sized), aad: &[u8], message: &[u8]) -> [u8; NONCE_SIZE] {
-    // HMAC over `0x0A || be64(len(aad)) || aad || message`, fed in parts so the
-    // plaintext is not copied into another buffer.
-    let d = sk_fmt.prf_parts(&[&[0x0A], &be_len_prefix(aad.len(), AAD_LEN_WIDTH_V8), aad, message]);
+fn synthetic_nonce(sk_fmt: &[u8], aad: &[u8], message: &[u8]) -> [u8; NONCE_SIZE] {
+    let mut buf = Vec::with_capacity(1 + AAD_LEN_WIDTH_V8 + aad.len() + message.len());
+    buf.push(0x0A);
+    buf.extend_from_slice(&be_len_prefix(aad.len(), AAD_LEN_WIDTH_V8));
+    buf.extend_from_slice(aad);
+    buf.extend_from_slice(message);
+    let d = hmac_digest(sk_fmt, &buf);
     let mut n = [0u8; NONCE_SIZE];
     n.copy_from_slice(&d[..NONCE_SIZE]);
     n
@@ -2275,11 +1746,11 @@ pub(crate) fn encrypt_bytes_v8_core(
 ) -> Result<Vec<u8>, String> {
     // CVF-37: `sk_fmt` keys every derivation; the guard wipes it on every exit.
     let sk_fmt = Secret32::new(derive_format_subkey(sk, FORMAT_BLOCK_V8));
-    encrypt_bytes_v8_core_inner(&HmacKey::new(sk_fmt.as_ref()), message, primes, aad, pad_profile)
+    encrypt_bytes_v8_core_inner(sk_fmt.as_ref(), message, primes, aad, pad_profile)
 }
 
 fn encrypt_bytes_v8_core_inner(
-    sk_fmt: &(impl Prf + ?Sized),
+    sk_fmt: &[u8; 32],
     message: &str,
     primes: &[u64],
     aad: &[u8],
@@ -2296,10 +1767,12 @@ fn encrypt_bytes_v8_core_inner(
     let block_size = pad_profile.block_size(codepoints.len())?;
     let padded = pad_to_block(&codepoints, sk_fmt, &nonce, block_size);
     let cypher = emit_tokens_v8(&padded, primes, sk_fmt, &nonce);
-    // nonce || (fixed-width token blob XOR keystream) || tag, written in place.
-    let mut payload = Vec::with_capacity(NONCE_SIZE + cypher.len() * TOKEN_WIDTH + TAG_SIZE);
+    let blob = fixed_encode_tokens(&cypher);
+    let ks = varint_keystream(sk_fmt, &nonce, blob.len());
+    let masked: Vec<u8> = blob.iter().zip(ks.iter()).map(|(a, b)| a ^ b).collect();
+    let mut payload = Vec::with_capacity(NONCE_SIZE + masked.len());
     payload.extend_from_slice(&nonce);
-    mask_tokens_into(&mut payload, &cypher, sk_fmt, &nonce);
+    payload.extend_from_slice(&masked);
     let tag = compute_auth_tag(sk_fmt, aad, &payload, AAD_LEN_WIDTH_V8);
     payload.extend_from_slice(&tag);
     Ok(payload)
@@ -2354,11 +1827,11 @@ pub(crate) fn decrypt_bytes_v8_core(
         );
     }
     let sk_fmt = Secret32::new(derive_format_subkey(sk, FORMAT_BLOCK_V8));
-    decrypt_bytes_v8_core_inner(&HmacKey::new(sk_fmt.as_ref()), ciphertext, primes, aad)
+    decrypt_bytes_v8_core_inner(sk_fmt.as_ref(), ciphertext, primes, aad)
 }
 
 fn decrypt_bytes_v8_core_inner(
-    sk_fmt: &(impl Prf + ?Sized),
+    sk_fmt: &[u8; 32],
     ciphertext: &[u8],
     primes: &[u64],
     aad: &[u8],
@@ -2372,19 +1845,10 @@ fn decrypt_bytes_v8_core_inner(
     }
     let nonce = &payload[..NONCE_SIZE];
     let masked = &payload[NONCE_SIZE..];
-    if masked.len() % TOKEN_WIDTH != 0 {
-        // Unreachable from `decrypt_bytes_v8_core`, which rejects any blob
-        // length that is not a multiple of the padding ceiling; kept so this
-        // function fails closed on its own, with the message the eager decoder gave.
-        return Err(format!(
-            "varint decode error: fixed-width token blob length ({}) is not a multiple of {}",
-            masked.len(),
-            TOKEN_WIDTH
-        ));
-    }
-    // Tokens are unmasked as `decrypt_core_v8` reads them.
-    let mut tokens = MaskedTokens::new(sk_fmt, nonce, masked);
-    let codepoints = decrypt_core_v8(nonce, &mut tokens, primes, sk_fmt)?;
+    let ks = varint_keystream(sk_fmt, nonce, masked.len());
+    let blob: Vec<u8> = masked.iter().zip(ks.iter()).map(|(a, b)| a ^ b).collect();
+    let tokens = fixed_decode_tokens(&blob).map_err(|e| format!("varint decode error: {}", e))?;
+    let codepoints = decrypt_core_v8(nonce, &tokens, primes, sk_fmt)?;
     // `decrypt_core_v8` has already rejected any non-scalar value, so this
     // maps every recovered codepoint rather than silently dropping some.
     let s: String = codepoints
@@ -2427,42 +1891,6 @@ pub fn fuzz_retag_block_v8(payload: &[u8], sk: &[u8; SK_SIZE], aad: &[u8]) -> [u
 #[doc(hidden)]
 pub fn ct_bench_eq(a: &[u8], b: &[u8]) -> bool {
     ct_eq_bytes(a, b)
-}
-
-/// Timing-harness hook: eight v8-style derivations `prf(tag || nonce ||
-/// be5(counter))` under the subkey `key`, through the batched path
-/// (`batched = true`, the multi-lane routine where the CPU has one) or one
-/// [`Prf::prf`] call each (`batched = false`, the path used before). Lets
-/// `examples/dudect_harness.rs` check that their running time does not depend
-/// on the key or on the derivation inputs.
-#[cfg(feature = "ct_bench")]
-#[doc(hidden)]
-pub fn ct_bench_derivations(
-    key: &[u8; 32],
-    nonce: &[u8; NONCE_SIZE],
-    counters: &[u64; hmac_lanes::MAX_LANES],
-    batched: bool,
-) -> [[u8; 32]; hmac_lanes::MAX_LANES] {
-    let kb = HmacKey::new(key);
-    let specs: [DerivSpec; hmac_lanes::MAX_LANES] =
-        std::array::from_fn(|j| DerivSpec::new(0x00, nonce, counters[j] & ((1u64 << 40) - 1), 5));
-    let mut out = [[0u8; 32]; hmac_lanes::MAX_LANES];
-    if batched {
-        kb.prf_batch(&specs, &mut out);
-    } else {
-        for (o, s) in out.iter_mut().zip(&specs) {
-            *o = kb.prf(&s.bytes());
-        }
-    }
-    out
-}
-
-/// Whether [`ct_bench_derivations`] with `batched = true` runs a multi-lane
-/// routine on this CPU.
-#[cfg(feature = "ct_bench")]
-#[doc(hidden)]
-pub fn ct_bench_lanes_available() -> bool {
-    hmac_lanes::available()
 }
 
 /// Fuzzing hook (CVF-V5-26): the v7 token stream `encrypt` would emit for
@@ -2625,7 +2053,7 @@ fn stream_v8_header(f: u32, nonce: &[u8; NONCE_SIZE]) -> [u8; 1 + 4 + NONCE_SIZE
 /// not sent in clear. Only the chunk count (`ceil(n / F)`) remains visible.
 #[cfg(any(test, feature = "experimental-stream"))]
 fn stream_v8_count_mask(
-    sk_fmt: &(impl Prf + ?Sized),
+    sk_fmt: &[u8; 32],
     f: u32,
     nonce: &[u8; NONCE_SIZE],
     chunk_count: u32,
@@ -2634,12 +2062,12 @@ fn stream_v8_count_mask(
     buf.push(DOMAIN_STREAM_V8_COUNT_MASK);
     buf.extend_from_slice(&stream_v8_header(f, nonce));
     buf.extend_from_slice(&chunk_count.to_be_bytes());
-    u64_from_be8(&sk_fmt.prf(&buf)[..8])
+    u64_from_be8(&hmac_digest(sk_fmt, &buf)[..8])
 }
 
 #[cfg(any(test, feature = "experimental-stream"))]
 fn derive_stream_v8_sub_nonce(
-    sk_fmt: &(impl Prf + ?Sized),
+    sk_fmt: &[u8; 32],
     nonce: &[u8; NONCE_SIZE],
     chunk_idx: u32,
 ) -> [u8; NONCE_SIZE] {
@@ -2647,7 +2075,7 @@ fn derive_stream_v8_sub_nonce(
     buf.push(DOMAIN_STREAM_V8_SUBNONCE);
     buf.extend_from_slice(nonce);
     buf.extend_from_slice(&chunk_idx.to_be_bytes());
-    let d = sk_fmt.prf(&buf);
+    let d = hmac_digest(sk_fmt, &buf);
     let mut out = [0u8; NONCE_SIZE];
     out.copy_from_slice(&d[..NONCE_SIZE]);
     out
@@ -2658,7 +2086,7 @@ fn derive_stream_v8_sub_nonce(
 /// wire from real codepoints once passed through `c * k + addend`.
 #[cfg(any(test, feature = "experimental-stream"))]
 fn derive_stream_v8_filler_cp(
-    sk_fmt: &(impl Prf + ?Sized),
+    sk_fmt: &[u8; 32],
     sub_nonce: &[u8; NONCE_SIZE],
     fill_idx: u32,
 ) -> u32 {
@@ -2666,7 +2094,7 @@ fn derive_stream_v8_filler_cp(
     buf.push(0x06);
     buf.extend_from_slice(sub_nonce);
     buf.extend_from_slice(&fill_idx.to_be_bytes());
-    let d = sk_fmt.prf(&buf);
+    let d = hmac_digest(sk_fmt, &buf);
     let n = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
     // CVF-42: streaming filler codepoints draw from the same padding
     // alphabet as pad_to_block.
@@ -2678,7 +2106,7 @@ fn derive_stream_v8_filler_cp(
 fn encrypt_v8_stream_chunk_core(
     chunk_cps: &[u32],
     primes: &[u64],
-    sk_fmt: &(impl Prf + ?Sized),
+    sk_fmt: &[u8; 32],
     sub_nonce: &[u8; NONCE_SIZE],
 ) -> Vec<u64> {
     emit_tokens_v8(chunk_cps, primes, sk_fmt, sub_nonce)
@@ -2690,44 +2118,24 @@ fn encrypt_v8_stream_chunk_core(
 /// runs of noise are capped at `MAX_NOISE_RUN`, and the tail is topped up
 /// with noise to that fixed ceiling (V2-CVF2) so the length never depends on
 /// the noise realisation.
-///
-/// The derivations are computed several at a time (see `hmac_lanes`): noise
-/// decisions for the positions ahead of the current one, real-token addends
-/// for the next real indices, and the two derivations of up to
-/// `hmac_lanes::MAX_LANES` noise tokens at once. The tokens are those of the
-/// one-at-a-time loop: each value comes from the same derivation input. When
-/// `sk_fmt` has no faster batch path ([`Prf::batches`]), each value is derived
-/// on its own, in the order of that loop.
-fn emit_tokens_v8(padded: &[u32], primes: &[u64], sk_fmt: &(impl Prf + ?Sized), nonce: &[u8]) -> Vec<u64> {
+fn emit_tokens_v8(padded: &[u32], primes: &[u64], sk_fmt: &[u8; 32], nonce: &[u8]) -> Vec<u64> {
     let noise_theta = derive_noise_threshold_v8(sk_fmt, nonce);
     let kk = primes.len() as u64;
-    let real_count = padded.len() as u64;
-    let ceiling = real_count * (MAX_NOISE_RUN + 1);
+    let ceiling = (padded.len() as u64) * (MAX_NOISE_RUN + 1);
     let mut cypher: Vec<u64> = Vec::with_capacity(ceiling as usize);
-    let mut noise_sel = PrfSeq::new(sk_fmt, nonce, 0x00, 5);
-    let mut addends = PrfSeq::new(sk_fmt, nonce, 0x01, 5);
-    let mut pending = PendingNoise::new();
-    let batching = sk_fmt.batches();
     let mut real_idx: u64 = 0;
     let mut ct_pos: u64 = 0;
     for &c in padded {
         let mut noise_run: u64 = 0;
-        // The run cap forces a real token at `ct_pos + MAX_NOISE_RUN`, so this
-        // run decides noise only below that position (see `decrypt_core_v8`).
-        let run_end = ct_pos + MAX_NOISE_RUN;
         loop {
             let k = primes[(real_idx % kk) as usize];
             let is_noise =
-                noise_run < MAX_NOISE_RUN && noise_bit_v8(&noise_sel.get(ct_pos, run_end), noise_theta);
-            if !is_noise {
-                cypher.push(c as u64 * k + addend_from(&addends.get(real_idx, real_count), k));
-            } else if batching {
-                // `noise_char * k + noise_addend`, written when the batch is computed.
-                cypher.push(0);
-                pending.push(&mut cypher, sk_fmt, nonce, ct_pos, k);
+                noise_run < MAX_NOISE_RUN && is_noise_pos_v8(sk_fmt, nonce, ct_pos, noise_theta);
+            cypher.push(if is_noise {
+                noise_token(sk_fmt, nonce, ct_pos, k)
             } else {
-                cypher.push(noise_token(sk_fmt, nonce, ct_pos, k));
-            }
+                c as u64 * k + derive_addend(sk_fmt, nonce, real_idx, k)
+            });
             ct_pos += 1;
             if !is_noise {
                 real_idx += 1;
@@ -2738,20 +2146,14 @@ fn emit_tokens_v8(padded: &[u32], primes: &[u64], sk_fmt: &(impl Prf + ?Sized), 
     }
     while (cypher.len() as u64) < ceiling {
         let k = primes[(real_idx % kk) as usize];
-        if batching {
-            cypher.push(0);
-            pending.push(&mut cypher, sk_fmt, nonce, ct_pos, k);
-        } else {
-            cypher.push(noise_token(sk_fmt, nonce, ct_pos, k));
-        }
+        cypher.push(noise_token(sk_fmt, nonce, ct_pos, k));
         ct_pos += 1;
     }
-    pending.flush(&mut cypher, sk_fmt, nonce);
     cypher
 }
 
 /// A noise token at position `ct_pos`: `noise_char * k + noise_addend`.
-fn noise_token(kb: &(impl Prf + ?Sized), nonce: &[u8], ct_pos: u64, k: u64) -> u64 {
+fn noise_token(kb: &[u8], nonce: &[u8], ct_pos: u64, k: u64) -> u64 {
     derive_noise_char(kb, nonce, ct_pos) * k + derive_noise_token_addend(kb, nonce, ct_pos, k)
 }
 
@@ -2760,7 +2162,7 @@ fn noise_token(kb: &(impl Prf + ?Sized), nonce: &[u8], ct_pos: u64, k: u64) -> u
 fn decrypt_v8_stream_chunk_core(
     chunk_tokens: &[u64],
     primes: &[u64],
-    sk_fmt: &(impl Prf + ?Sized),
+    sk_fmt: &[u8; 32],
     sub_nonce: &[u8; NONCE_SIZE],
     f: u32,
 ) -> Result<Vec<u32>, String> {
@@ -2808,7 +2210,7 @@ fn decrypt_v8_stream_chunk_core(
 
 #[cfg(any(test, feature = "experimental-stream"))]
 fn compute_stream_v8_chunk_tag(
-    sk_fmt: &(impl Prf + ?Sized),
+    sk_fmt: &[u8; 32],
     f: u32,
     nonce: &[u8; NONCE_SIZE],
     chunk_idx: u32,
@@ -2822,12 +2224,12 @@ fn compute_stream_v8_chunk_tag(
     buf.extend_from_slice(&be_len_prefix(aad.len(), AAD_LEN_WIDTH_V8));
     buf.extend_from_slice(aad);
     buf.extend_from_slice(masked_chunk);
-    sk_fmt.prf(&buf)
+    hmac_digest(sk_fmt, &buf)
 }
 
 #[cfg(any(test, feature = "experimental-stream"))]
 fn compute_stream_v8_sentinel_tag(
-    sk_fmt: &(impl Prf + ?Sized),
+    sk_fmt: &[u8; 32],
     f: u32,
     nonce: &[u8; NONCE_SIZE],
     chunk_count: u32,
@@ -2841,7 +2243,7 @@ fn compute_stream_v8_sentinel_tag(
     buf.extend_from_slice(&be_len_prefix(aad.len(), AAD_LEN_WIDTH_V8));
     buf.extend_from_slice(aad);
     buf.extend_from_slice(&total_real_cps.to_be_bytes());
-    sk_fmt.prf(&buf)
+    hmac_digest(sk_fmt, &buf)
 }
 
 #[cfg(any(test, feature = "experimental-stream"))]
@@ -2860,7 +2262,7 @@ fn emit_stream_v8_chunk(
     codepoints_f: &[u32],
     idx: u32,
     primes: &[u64],
-    sk_fmt: &(impl Prf + ?Sized),
+    sk_fmt: &[u8; 32],
     nonce: &[u8; NONCE_SIZE],
     aad: &[u8],
 ) -> Vec<u8> {
@@ -2898,14 +2300,14 @@ pub(crate) fn encrypt_stream_ae_v8_with_nonce(
     validate_stream_v8_frame(frame_codepoints)?;
 
     let sk_fmt = Secret32::new(derive_format_subkey(sk, FORMAT_STREAM_AE_V8));
-    encrypt_stream_ae_v8_inner(plaintext, primes, &HmacKey::new(sk_fmt.as_ref()), nonce, aad, frame_codepoints)
+    encrypt_stream_ae_v8_inner(plaintext, primes, sk_fmt.as_ref(), nonce, aad, frame_codepoints)
 }
 
 #[cfg(any(test, feature = "experimental-stream"))]
 fn encrypt_stream_ae_v8_inner(
     plaintext: &str,
     primes: &[u64],
-    sk_fmt: &(impl Prf + ?Sized),
+    sk_fmt: &[u8; 32],
     nonce: &[u8; NONCE_SIZE],
     aad: &[u8],
     frame_codepoints: u32,
@@ -3010,7 +2412,7 @@ pub fn encrypt_stream_ae_v8_key(
     validate_stream_v8_frame(frame_codepoints)?;
     let nonce = generate_nonce_with_crng_check()?;
     let sk_fmt = Secret32::new(derive_format_subkey(key.sk(), FORMAT_STREAM_AE_V8));
-    encrypt_stream_ae_v8_inner(plaintext, key.primes(), &HmacKey::new(sk_fmt.as_ref()), &nonce, aad, frame_codepoints)
+    encrypt_stream_ae_v8_inner(plaintext, key.primes(), sk_fmt.as_ref(), &nonce, aad, frame_codepoints)
 }
 
 /// [`decrypt_stream_ae_v8`] taking a validated [`NapqesKey`]: no per-call
@@ -3020,7 +2422,7 @@ pub fn decrypt_stream_ae_v8_key(stream: &[u8], key: &NapqesKey, aad: &[u8]) -> R
     #[cfg(feature = "fips_gate")]
     self_test::require_post().map_err(|e| e.to_string())?;
     let sk_fmt = Secret32::new(derive_format_subkey(key.sk(), FORMAT_STREAM_AE_V8));
-    decrypt_stream_ae_v8_inner(stream, key.primes(), &HmacKey::new(sk_fmt.as_ref()), aad)
+    decrypt_stream_ae_v8_inner(stream, key.primes(), sk_fmt.as_ref(), aad)
 }
 
 /// v8 streaming-AE decryption -- consumes the full ciphertext byte stream.
@@ -3050,14 +2452,14 @@ pub fn decrypt_stream_ae_v8(
     self_test::require_post().map_err(|e| e.to_string())?;
     validate_key(primes)?;
     let sk_fmt = Secret32::new(derive_format_subkey(sk, FORMAT_STREAM_AE_V8));
-    decrypt_stream_ae_v8_inner(stream, primes, &HmacKey::new(sk_fmt.as_ref()), aad)
+    decrypt_stream_ae_v8_inner(stream, primes, sk_fmt.as_ref(), aad)
 }
 
 #[cfg(any(test, feature = "experimental-stream"))]
 fn decrypt_stream_ae_v8_inner(
     stream: &[u8],
     primes: &[u64],
-    sk_fmt: &(impl Prf + ?Sized),
+    sk_fmt: &[u8; 32],
     aad: &[u8],
 ) -> Result<String, String> {
     if stream.len() < 1 + 4 + NONCE_SIZE {
@@ -3583,7 +2985,6 @@ mod tests {
 
     /// A v7 ciphertext whose tag verifies under `key` regardless of whether
     /// `key` passes validation (key_bytes and HMAC are defined for any key).
-    #[cfg(not(feature = "fips_provider"))]
     fn v7_tagged_under(key: &[u64]) -> Vec<u8> {
         let mut ct = vec![0u8; NONCE_SIZE + 8 * 20];
         let tag = compute_auth_tag(&key_bytes(key), b"", &ct, AAD_LEN_WIDTH_V7);
@@ -3591,8 +2992,6 @@ mod tests {
         ct
     }
 
-    // Sub-112-bit keys: FIPS builds stop these before validation (fips_v7_rejects_sub_112_bit_keys).
-    #[cfg(not(feature = "fips_provider"))]
     #[test]
     fn cvf15_v7_decrypt_bytes_rejects_empty_key() {
         // CVF-V5-12: a forged ciphertext fails the tag before validation runs;
@@ -3631,7 +3030,6 @@ mod tests {
         assert!(err.contains("non-empty"), "expected empty-key error, got: {}", err);
     }
 
-    #[cfg(not(feature = "fips_provider"))]
     #[test]
     fn cvf15_v7_decrypt_str_rejects_bad_key() {
         let ct = STANDARD.encode(v7_tagged_under(&[1]));
@@ -3645,30 +3043,12 @@ mod tests {
         assert!(err.contains("not prime"), "expected primality error, got: {}", err);
     }
 
-    #[cfg(not(feature = "fips_provider"))]
     #[test]
     fn cvf15_v7_decrypt_raw_rejects_bad_key() {
         let err = decrypt_raw(&[0u8; 100], &[], b"").unwrap_err();
         assert!(err.contains("Authentication failed"), "got: {}", err);
         let err = decrypt_raw(&v7_tagged_under(&[5, 5]), &[5, 5], b"").unwrap_err();
         assert!(err.contains("duplicates"), "expected duplicate error, got: {}", err);
-    }
-
-    // FIPS builds: errors, not provider panics, for keys HMAC cannot use (SP 800-131A).
-    #[cfg(feature = "fips_provider")]
-    #[test]
-    fn fips_v7_hmac_key_length_rules() {
-        assert!(decrypt_bytes(&[0u8; 100], &[], b"").unwrap_err().contains("non-empty"));
-        assert!(decrypt_raw(&[0u8; 100], &[], b"").unwrap_err().contains("non-empty"));
-        for key in [&[1_000_003][..], &[1_000_003, 1_000_033][..]] {
-            let err = encrypt_bytes("hi", key, b"").unwrap_err();
-            assert!(err.contains("112-bit"), "got: {}", err);
-            // Legacy-use verification still runs (and fails the forged tag).
-            assert!(decrypt_bytes(&[0u8; 100], key, b"").unwrap_err().contains("Authentication failed"));
-        }
-        let three = [1_000_003, 1_000_033, 1_000_037];
-        let ct = encrypt_bytes("hi", &three, b"").unwrap();
-        assert_eq!(decrypt_bytes(&ct, &three, b"").unwrap(), "hi");
     }
 
     #[test]
@@ -4582,371 +3962,5 @@ mod v5_tests {
         let msg: Vec<u32> = "é😀A".chars().map(|c| c as u32).collect();
         let (n, t) = encrypt(&msg, &key).unwrap();
         assert_eq!(decrypt(&n, &t, &key).unwrap(), msg);
-    }
-}
-/// The batched derivation paths against the one-at-a-time code they replace.
-#[cfg(test)]
-mod batch_equivalence_tests {
-    use super::*;
-    use rand::{rngs::StdRng, Rng, SeedableRng};
-
-    /// `emit_tokens_v8` before batching, verbatim.
-    fn emit_tokens_v8_one_at_a_time(padded: &[u32], primes: &[u64], sk_fmt: &(impl Prf + ?Sized), nonce: &[u8]) -> Vec<u64> {
-        let noise_theta = derive_noise_threshold_v8(sk_fmt, nonce);
-        let kk = primes.len() as u64;
-        let ceiling = (padded.len() as u64) * (MAX_NOISE_RUN + 1);
-        let mut cypher: Vec<u64> = Vec::with_capacity(ceiling as usize);
-        let mut real_idx: u64 = 0;
-        let mut ct_pos: u64 = 0;
-        for &c in padded {
-            let mut noise_run: u64 = 0;
-            loop {
-                let k = primes[(real_idx % kk) as usize];
-                let is_noise =
-                    noise_run < MAX_NOISE_RUN && is_noise_pos_v8(sk_fmt, nonce, ct_pos, noise_theta);
-                cypher.push(if is_noise {
-                    noise_token(sk_fmt, nonce, ct_pos, k)
-                } else {
-                    c as u64 * k + derive_addend(sk_fmt, nonce, real_idx, k)
-                });
-                ct_pos += 1;
-                if !is_noise {
-                    real_idx += 1;
-                    break;
-                }
-                noise_run += 1;
-            }
-        }
-        while (cypher.len() as u64) < ceiling {
-            let k = primes[(real_idx % kk) as usize];
-            cypher.push(noise_token(sk_fmt, nonce, ct_pos, k));
-            ct_pos += 1;
-        }
-        cypher
-    }
-
-    /// `decrypt_core_v8` before batching and lazy unmasking, verbatim.
-    fn decrypt_core_v8_one_at_a_time(nonce: &[u8], cypher: &[u64], key: &[u64], kb: &(impl Prf + ?Sized)) -> Result<Vec<u32>, String> {
-        let ceiling_unit = MAX_NOISE_RUN + 1;
-        let n_tokens = cypher.len() as u64;
-        if n_tokens % ceiling_unit != 0 {
-            return Err(
-                "Malformed v8 ciphertext: token count is not a multiple of the padding ceiling; \
-                 expected exactly real_token_count * (MAX_NOISE_RUN + 1) tokens.".into(),
-            );
-        }
-        let real_count = n_tokens / ceiling_unit;
-        let legal_real_count = real_count
-            .checked_sub(2)
-            .map(|b| b.is_power_of_two() && b.trailing_zeros() >= PAD_MIN_EXP && b.trailing_zeros() <= PAD_MAX_EXP)
-            .unwrap_or(false);
-        if !legal_real_count {
-            return Err(format!(
-                "Malformed v8 ciphertext: real-token count {} is not B + 2 for any \
-                 reachable padded block size B in [{}, {}].",
-                real_count,
-                1u64 << PAD_MIN_EXP,
-                1u64 << PAD_MAX_EXP
-            ));
-        }
-        let noise_theta = derive_noise_threshold_v8(kb, nonce);
-        let kk = key.len() as u64;
-        let mut padded: Vec<u32> = Vec::new();
-        let mut real_idx: u64 = 0;
-        let mut ct_pos: u64 = 0;
-        while real_idx < real_count {
-            let mut noise_run: u64 = 0;
-            while noise_run < MAX_NOISE_RUN && ct_pos < n_tokens && is_noise_pos_v8(kb, nonce, ct_pos, noise_theta) {
-                ct_pos += 1;
-                noise_run += 1;
-            }
-            if ct_pos >= n_tokens {
-                return Err(format!(
-                    "Truncated v8 ciphertext: token stream ended at position {} \
-                     of {} after recovering {} of {} real tokens; expected another \
-                     real token (noise run length reached {} of max {}).",
-                    ct_pos, n_tokens, real_idx, real_count, noise_run, MAX_NOISE_RUN
-                ));
-            }
-            let k = key[(real_idx % kk) as usize];
-            let addend = derive_addend(kb, nonce, real_idx, k);
-            let token = cypher[ct_pos as usize];
-            if token < addend || (token - addend) % k != 0 {
-                return Err(format!(
-                    "Malformed v8 ciphertext: token at position {} is not of the form \
-                     codepoint * k + addend for key element {}.",
-                    ct_pos, k
-                ));
-            }
-            let cp = (token - addend) / k;
-            if cp > 0x10FFFF || char::from_u32(cp as u32).is_none() {
-                return Err(format!(
-                    "Malformed v8 ciphertext: recovered value {} at position {} is not a \
-                     Unicode scalar value.",
-                    cp, ct_pos
-                ));
-            }
-            padded.push(cp as u32);
-            ct_pos += 1;
-            real_idx += 1;
-        }
-        unpad_message(&padded)
-    }
-
-    /// `decrypt_bytes_v8_core_inner` before lazy unmasking (eager keystream,
-    /// eager decode, then the verbatim core above).
-    fn decrypt_inner_one_at_a_time(sk_fmt: &(impl Prf + ?Sized), ciphertext: &[u8], primes: &[u64], aad: &[u8]) -> Result<String, String> {
-        let split = ciphertext.len() - TAG_SIZE;
-        let payload = &ciphertext[..split];
-        let recv_tag = &ciphertext[split..];
-        let mut buf = Vec::new();
-        buf.push(0x03);
-        buf.extend_from_slice(&payload[..NONCE_SIZE]);
-        buf.extend_from_slice(&be_len_prefix(aad.len(), AAD_LEN_WIDTH_V8));
-        buf.extend_from_slice(aad);
-        buf.extend_from_slice(&payload[NONCE_SIZE..]);
-        if !ct_eq_bytes(recv_tag, &sk_fmt.prf(&buf)) {
-            return Err("Authentication failed: invalid HMAC tag.".into());
-        }
-        let nonce = &payload[..NONCE_SIZE];
-        let masked = &payload[NONCE_SIZE..];
-        let mut ks = Vec::new();
-        let mut block: u32 = 0;
-        while ks.len() < masked.len() {
-            ks.extend_from_slice(&sk_fmt.prf(&deriv_input(0x07, nonce, &block.to_be_bytes())));
-            block += 1;
-        }
-        let blob: Vec<u8> = masked.iter().zip(ks.iter()).map(|(a, b)| a ^ b).collect();
-        let tokens = fixed_decode_tokens(&blob).map_err(|e| format!("varint decode error: {}", e))?;
-        let codepoints = decrypt_core_v8_one_at_a_time(nonce, &tokens, primes, sk_fmt)?;
-        codepoints
-            .into_iter()
-            .map(|c| char::from_u32(c).ok_or_else(|| format!("Malformed v8 plaintext: {} is not a Unicode scalar value.", c)))
-            .collect()
-    }
-
-    fn random_scalar(rng: &mut StdRng) -> u32 {
-        loop {
-            let c = match rng.gen_range(0..4) {
-                0 => rng.gen_range(0x20..0x7f),
-                1 => rng.gen_range(0..0x800),
-                2 => rng.gen_range(0..0x10000),
-                _ => rng.gen_range(0..=0x10FFFF),
-            };
-            if char::from_u32(c).is_some() {
-                return c;
-            }
-        }
-    }
-
-    fn random_key(rng: &mut StdRng) -> (Vec<u64>, HmacKey, [u8; 32]) {
-        let count = rng.gen_range(1..=16);
-        let primes = generate_prime_numbers(count, MIN_KEY_PRIME, MAX_KEY_PRIME).unwrap();
-        let sk_fmt: [u8; 32] = rng.gen();
-        (primes, HmacKey::new(&sk_fmt), sk_fmt)
-    }
-
-    /// Batched helpers give the values of the scalar derivations, for every
-    /// window the callers use.
-    #[test]
-    fn prf_seq_and_pending_noise_match_scalar() {
-        let mut rng = StdRng::seed_from_u64(1);
-        for _ in 0..40 {
-            let (_, kb, raw) = random_key(&mut rng);
-            let nonce: [u8; NONCE_SIZE] = rng.gen();
-            let end = rng.gen_range(1..200u64);
-            for (tag, width) in [(0x00u8, 5u8), (0x01, 5), (0x06, 4), (0x07, 4)] {
-                let mut seq = PrfSeq::new(&kb, &nonce, tag, width);
-                let mut c = 0u64;
-                while c < end {
-                    let want = if width == 5 {
-                        raw.prf(&deriv_input(tag, &nonce, &be5(c)))
-                    } else {
-                        raw.prf(&deriv_input(tag, &nonce, &(c as u32).to_be_bytes()))
-                    };
-                    let local_end = (c + rng.gen_range(1..12)).min(end);
-                    assert_eq!(seq.get(c, local_end), want);
-                    c += rng.gen_range(1..4);
-                }
-            }
-            let k = generate_prime_numbers(1, MIN_KEY_PRIME, MAX_KEY_PRIME).unwrap()[0];
-            let n = rng.gen_range(1..40usize);
-            let mut cy = vec![0u64; n];
-            let mut pend = PendingNoise::new();
-            for p in 0..n {
-                pend.push(&mut cy, &kb, &nonce, p as u64, k);
-            }
-            pend.flush(&mut cy, &kb, &nonce);
-            for (p, &t) in cy.iter().enumerate() {
-                assert_eq!(t, noise_token(&raw, &nonce, p as u64, k));
-            }
-        }
-    }
-
-    /// The batched token emitter equals the one-at-a-time loop, also for
-    /// nonces whose noise threshold sits near either end of its interval.
-    #[test]
-    fn emit_tokens_v8_matches_one_at_a_time() {
-        let mut rng = StdRng::seed_from_u64(2);
-        for i in 0..150 {
-            let (primes, kb, raw) = random_key(&mut rng);
-            let nonce: [u8; NONCE_SIZE] = rng.gen();
-            let n = [0usize, 1, 2, 7, 18, 34][i % 6] + rng.gen_range(0..40);
-            let padded: Vec<u32> = (0..n).map(|_| random_scalar(&mut rng)).collect();
-            let want = emit_tokens_v8_one_at_a_time(&padded, &primes, &raw, &nonce);
-            assert_eq!(emit_tokens_v8(&padded, &primes, &kb, &nonce), want, "case {} (HmacKey)", i);
-            // Raw key bytes never batch: the unbatched branch of the same code.
-            assert_eq!(emit_tokens_v8(&padded, &primes, &raw, &nonce), want, "case {} (raw key)", i);
-        }
-    }
-
-    /// Full v8 encryption through the batched path equals the
-    /// one-at-a-time pipeline (padding, tokens, keystream, tag) byte for byte.
-    #[test]
-    fn encrypt_matches_one_at_a_time_pipeline() {
-        let mut rng = StdRng::seed_from_u64(3);
-        for i in 0..60 {
-            let (primes, kb, raw) = random_key(&mut rng);
-            let len = [0usize, 1, 15, 16, 17, 100, 300][i % 7];
-            let msg: String = (0..len).map(|_| char::from_u32(random_scalar(&mut rng)).unwrap()).collect();
-            let aad: Vec<u8> = (0..rng.gen_range(0..90)).map(|_| rng.gen()).collect();
-            let got = encrypt_bytes_v8_core_inner(&kb, &msg, &primes, &aad, PadProfile::Bucket).unwrap();
-            // One-at-a-time pipeline with the raw subkey bytes.
-            let mut sn = vec![0x0A];
-            sn.extend_from_slice(&be_len_prefix(aad.len(), AAD_LEN_WIDTH_V8));
-            sn.extend_from_slice(&aad);
-            sn.extend_from_slice(msg.as_bytes());
-            let nonce: [u8; NONCE_SIZE] = raw.prf(&sn)[..NONCE_SIZE].try_into().unwrap();
-            let cps: Vec<u32> = msg.chars().map(|c| c as u32).collect();
-            let b = PadProfile::Bucket.block_size(cps.len()).unwrap();
-            let mut padded = vec![((cps.len() >> 8) & 0xFF) as u32, (cps.len() & 0xFF) as u32];
-            padded.extend_from_slice(&cps);
-            for j in 0..b - cps.len() {
-                padded.push(pad_char_from(&raw.prf(&deriv_input(0x06, &nonce, &(j as u32).to_be_bytes()))));
-            }
-            let blob = fixed_encode_tokens(&emit_tokens_v8_one_at_a_time(&padded, &primes, &raw, &nonce));
-            let mut want = nonce.to_vec();
-            let mut block: u32 = 0;
-            let mut ks = Vec::new();
-            while ks.len() < blob.len() {
-                ks.extend_from_slice(&raw.prf(&deriv_input(0x07, &nonce, &block.to_be_bytes())));
-                block += 1;
-            }
-            want.extend(blob.iter().zip(&ks).map(|(a, b)| a ^ b));
-            let mut tagin = vec![0x03];
-            tagin.extend_from_slice(&nonce);
-            tagin.extend_from_slice(&be_len_prefix(aad.len(), AAD_LEN_WIDTH_V8));
-            tagin.extend_from_slice(&aad);
-            tagin.extend_from_slice(&want[NONCE_SIZE..]);
-            want.extend_from_slice(&raw.prf(&tagin));
-            assert_eq!(got, want, "case {}", i);
-            let got_raw = encrypt_bytes_v8_core_inner(&raw, &msg, &primes, &aad, PadProfile::Bucket).unwrap();
-            assert_eq!(got_raw, want, "case {} (raw key)", i);
-        }
-    }
-
-    /// Lazy decryption returns exactly what eager decryption returns (value
-    /// or error message) for valid ciphertexts and for ciphertexts that pass
-    /// the tag but are malformed: random blobs, real tokens or filler altered,
-    /// and blobs of every legal and illegal length.
-    #[test]
-    fn decrypt_matches_one_at_a_time_on_authentic_and_malformed_input() {
-        let mut rng = StdRng::seed_from_u64(4);
-        let unit = TOKEN_WIDTH * (MAX_NOISE_RUN as usize + 1);
-        let mut outcomes = std::collections::BTreeMap::<String, usize>::new();
-        for i in 0..600 {
-            let (primes, kb, raw) = random_key(&mut rng);
-            let aad: Vec<u8> = (0..rng.gen_range(0..20)).map(|_| rng.gen()).collect();
-            let len = rng.gen_range(0..70);
-            let msg: String = (0..len).map(|_| char::from_u32(random_scalar(&mut rng)).unwrap()).collect();
-            let mut ct = encrypt_bytes_v8_core_inner(&kb, &msg, &primes, &aad, PadProfile::Bucket).unwrap();
-            match i % 6 {
-                0 => {}
-                5 => {
-                    // Well-formed tokens of a legal length around a padded block
-                    // that is not: bad or overlong length prefix, surrogates,
-                    // values above U+10FFFF.
-                    let b = 1usize << rng.gen_range(PAD_MIN_EXP..=6);
-                    let mut padded: Vec<u32> = (0..b + 2).map(|_| random_scalar(&mut rng)).collect();
-                    match rng.gen_range(0..4) {
-                        0 => padded[rng.gen_range(0..2)] = rng.gen_range(0x100..0x10000),
-                        1 => {
-                            padded[0] = rng.gen_range(0..0x100);
-                            padded[1] = rng.gen_range(0..0x100);
-                        }
-                        2 => padded[rng.gen_range(2..b + 2)] = rng.gen_range(0xD800..0xE000),
-                        _ => padded[rng.gen_range(0..b + 2)] = rng.gen_range(0x110000..0x200000),
-                    }
-                    let nonce: [u8; NONCE_SIZE] = rng.gen();
-                    let tokens = emit_tokens_v8_one_at_a_time(&padded, &primes, &raw, &nonce);
-                    ct = nonce.to_vec();
-                    mask_tokens_into(&mut ct, &tokens, &raw, &nonce);
-                    ct.extend_from_slice(&[0u8; TAG_SIZE]);
-                }
-                1 => {
-                    // Random blob of a random multiple of the ceiling unit.
-                    let units = rng.gen_range(0..40);
-                    let nonce = ct[..NONCE_SIZE].to_vec();
-                    ct = nonce;
-                    ct.extend((0..units * unit).map(|_| rng.gen::<u8>()));
-                    ct.extend_from_slice(&[0u8; TAG_SIZE]);
-                }
-                2 | 3 => {
-                    // Flip bytes anywhere in the masked blob.
-                    let blob_len = ct.len() - NONCE_SIZE - TAG_SIZE;
-                    for _ in 0..rng.gen_range(1..4) {
-                        let at = NONCE_SIZE + rng.gen_range(0..blob_len);
-                        ct[at] ^= 1 << rng.gen_range(0..8);
-                    }
-                }
-                _ => {
-                    // Keep a legal-size prefix of the blob or extend it.
-                    let blob_len = ct.len() - NONCE_SIZE - TAG_SIZE;
-                    let units = rng.gen_range(0..2 * blob_len / unit + 2);
-                    let mut blob = ct[NONCE_SIZE..NONCE_SIZE + blob_len].to_vec();
-                    blob.resize(units * unit, rng.gen());
-                    ct.truncate(NONCE_SIZE);
-                    ct.extend_from_slice(&blob);
-                    ct.extend_from_slice(&[0u8; TAG_SIZE]);
-                }
-            }
-            if i % 6 != 0 {
-                // Re-tag so the altered ciphertext authenticates.
-                let split = ct.len() - TAG_SIZE;
-                let tag = compute_auth_tag(&raw, &aad, &ct[..split], AAD_LEN_WIDTH_V8);
-                ct[split..].copy_from_slice(&tag);
-            }
-            let got = decrypt_bytes_v8_core_inner(&kb, &ct, &primes, &aad);
-            let want = decrypt_inner_one_at_a_time(&raw, &ct, &primes, &aad);
-            assert_eq!(got, want, "case {}", i);
-            assert_eq!(decrypt_bytes_v8_core_inner(&raw, &ct, &primes, &aad), want, "case {} (raw key)", i);
-            if i % 6 == 0 {
-                assert_eq!(got.as_deref(), Ok(msg.as_str()));
-            }
-            let kind = match &got {
-                Ok(_) => "ok".to_string(),
-                Err(e) => e.split_whitespace().take(3).collect::<Vec<_>>().join(" "),
-            };
-            *outcomes.entry(kind).or_default() += 1;
-        }
-        // The cases above reach success and several distinct rejections.
-        assert!(outcomes.len() >= 6, "{:?}", outcomes);
-        eprintln!("decrypt outcomes: {:?}", outcomes);
-    }
-
-    /// `prf_parts` equals `prf` of the concatenation for every key type.
-    #[test]
-    fn prf_parts_matches_concatenation() {
-        let mut rng = StdRng::seed_from_u64(5);
-        for _ in 0..100 {
-            let klen = rng.gen_range(0..100);
-            let key: Vec<u8> = (0..klen).map(|_| rng.gen()).collect();
-            let parts: Vec<Vec<u8>> = (0..rng.gen_range(0..6)).map(|_| (0..rng.gen_range(0..150)).map(|_| rng.gen()).collect()).collect();
-            let refs: Vec<&[u8]> = parts.iter().map(|p| p.as_slice()).collect();
-            let want = hmac_digest(&key, &parts.concat());
-            assert_eq!(HmacKey::new(&key).prf_parts(&refs), want);
-            assert_eq!(key.prf_parts(&refs), want);
-            assert_eq!(key.as_slice().prf_parts(&refs), want);
-        }
     }
 }

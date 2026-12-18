@@ -1,5 +1,0 @@
-# Build context for demos/legacy_shield/gateway/Dockerfile (context = rust/).
-target
-target-*
-fuzz/target
-**/*.pdb
