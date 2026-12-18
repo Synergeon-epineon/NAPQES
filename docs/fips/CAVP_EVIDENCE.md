@@ -1,7 +1,7 @@
 # NAPQES CAVP Algorithm Validation Evidence
 
-**Version:** 0.1  
-**Date:** 2026-05-28  
+**Version:** 0.2  
+**Date:** 2026-12-07 (v0.1: 2026-05-28)  
 **Status:** DRAFT — pending CMVP lab review  
 **References:** NIST CAVP (https://csrc.nist.gov/projects/cryptographic-algorithm-validation-program),
 [`docs/PRIMITIVES_ATTESTATION.md`](../PRIMITIVES_ATTESTATION.md),
@@ -44,8 +44,22 @@ submitted as a module that delegates HMAC-SHA256 to a CAVP-validated
 provider. The pure-Rust `sha2` + `hmac` crates MUST be replaced (or
 conditionally compiled to call) the OS-validated provider.
 
-This is a Phase 4 implementation item (workstream 4.1). The current
-pre-attestation phase documents the required provider chain.
+**Implemented 2026-12-07** as the `fips_provider` cargo feature
+(`rust/src/fips_provider.rs`). In FIPS builds every AEAD HMAC-SHA256 call and
+every DRBG draw goes to the provider:
+
+| Platform | HMAC-SHA256 | DRBG | Tested |
+|---|---|---|---|
+| Windows 10+ | `BCryptHash(BCRYPT_HMAC_SHA256_ALG_HANDLE, …)` | `BCryptGenRandom(…, BCRYPT_USE_SYSTEM_PREFERRED_RNG)` | Yes: full KAT corpus byte-identical, 196/196 lib tests |
+| Linux / macOS | OpenSSL 3 `EVP_MAC` HMAC (keyed context, `EVP_MAC_CTX_dup` per message) | `RAND_bytes` | **Yes (2026-12-08, G-6 closed):** Debian Bookworm + OpenSSL 3.0.9 FIPS provider, 196/196 lib tests, byte-identical output, fail-closed without FIPS config |
+
+The FrodoKEM / X25519 / HKDF code in `kem.rs` and `kem_exchange.rs` still uses
+the Rust crates. These are non-approved services, so no CAVP certificate is
+claimed for them.
+
+Whether this module's own certificate may rely on the provider's CAVP
+certificates is lab question Q1 ([CMVP_SUBMISSION.md](CMVP_SUBMISSION.md)).
+The fallback is ACVP testing of the in-boundary Rust `hmac`/`sha2` code.
 
 ---
 
@@ -140,9 +154,9 @@ security function in the CMVP Security Policy. The approved security
 functions are HMAC-SHA256 and SHA-256, used within the non-approved AEAD
 construction.
 
-For customers requiring a FIPS 140-3 validated AEAD: use AES-256-GCM from
-a validated module for the primary AEAD layer and treat NAPQES as an
-additional confidentiality layer on top.
+FIPS 140-3 approves only NIST-standardised encryption algorithms, so no
+certificate can list NAPQES encryption as approved. The claim the company
+can make is set out in [CMVP_SUBMISSION.md §1](CMVP_SUBMISSION.md).
 
 ---
 
@@ -153,7 +167,11 @@ each approved security function at power-on. KAT vectors for HMAC-SHA256
 (as used in NAPQES derivation functions and authentication) are included in
 the module's power-on self-test (`rust/src/self_test.rs`).
 
-KAT source vectors: `tests/kat/v6_vectors.json` (V002: key = [1000003, 1000033,
+**KAT-0 (added 2026-12-07)** is a direct HMAC-SHA256 CAST: RFC 4231 test
+case 2 (key `"Jefe"`), run through the module's HMAC function, so in FIPS
+builds it tests the provider path itself.
+
+AEAD KAT source vectors: `tests/kat/v6_vectors.json` (V002: key = [1000003, 1000033,
 1000037, 1000039], message = "A", nonce = 9c6c0b921a83849cdbf2fe7efb743fe9).
 
 The KAT exercises `encrypt_bytes_with_nonce` → `decrypt_bytes` → tamper-reject
@@ -165,11 +183,12 @@ cycle, which internally exercises HMAC-SHA256 in all 8 domain roles.
 
 | Item | Action | Owner |
 |---|---|---|
-| Replace `sha2` / `hmac` with OS-validated provider | Implement CNG / OpenSSL FIPS backend | Engineering |
+| Replace `sha2` / `hmac` with OS-validated provider | **Done: Windows CNG (2026-12-07), Linux OpenSSL 3 FIPS provider (2026-12-08, G-6 closed).** | Engineering |
+| Replace `rand::thread_rng` with an approved DRBG | **Done in `fips_provider` builds, 2026-12-07** | Engineering |
 | Submit HMAC-SHA256 to CAVP (if not using provider) | Engage NVLAP-accredited test lab | Compliance |
 | Submit SHA-256 to CAVP (if not using provider) | Same lab | Compliance |
 | CRNG test — submit DRBG health-test evidence | Document DRBG health test | Engineering |
-| KAT vectors — confirm alignment with CAVP | Cross-reference v6_vectors.json with HMAC test vectors | Engineering |
+| KAT vectors — confirm alignment with CAVP | **Done:** KAT-0 uses RFC 4231 test case 2 | Engineering |
 
 ---
 

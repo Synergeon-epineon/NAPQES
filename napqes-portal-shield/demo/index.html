@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>NAPQES portal shield demo</title>
+  <style>
+    body { font: 16px system-ui; max-width: 36rem; margin: 2rem auto; }
+    label { display: block; margin: .5rem 0; }
+    [data-napqes-status][data-ok="true"] { color: #060; }
+    [data-napqes-status][data-ok="false"] { color: #a00; }
+  </style>
+</head>
+<body>
+  <h1>Secure login (demo)</h1>
+  <!-- No action attribute: there is no plaintext submit path. -->
+  <form id="login" data-napqes-route="login">
+    <label>User <input name="user" autocomplete="username"></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password"></label>
+    <button>Sign in</button>
+  </form>
+  <script type="module" src="/static/dist/loader.js"
+    data-napqes-policy="/.well-known/napqes-policy.bin"
+    data-napqes-gateway="/napqes/v1"
+    data-napqes-roots="__ROOTS__"
+    data-napqes-threshold="2"></script>
+</body>
+</html>

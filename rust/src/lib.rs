@@ -51,12 +51,25 @@
 //! error. The v7 decryptors apply a relaxed policy once, after the tag has
 //! verified (CVF-V5-12, CVF-V5-16; see [`decrypt_bytes`]).
 
+// Native-only: these modules use C-backed FrodoKEM, sockets or the OT
+// gateway stack, none of which build for wasm32.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod self_test;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod kem;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod gateway;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod kem_exchange;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ot_frame;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod protocols;
+/// Portal-shield modules (HPKE export schedule, envelope); pure Rust, built
+/// on native and wasm32.
+pub mod shield;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
 // CVF-V5-6: the unpublished `vale` module, its feature and the SPHINCS+
 // dependency it pulled into every build were removed from this crate.
 
