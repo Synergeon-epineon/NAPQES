@@ -24,7 +24,7 @@ S2-6	Explicitly document the key-ordering security parameter in every language A
 ###	Action	Notes
 S3-1	Resolve any findings categorized "must fix" before the report is finalized	Coordinate timeline with reviewing firm
 S3-2	Publish dudect TVLA methodology and t-statistic history in DUDECT_ATTESTATION.md	Supports any side-channel claims in the report
-S3-3	Begin SBOM generation (CycloneDX JSON) for all three language implementations	CRA Art. 14 requirement; needed before VDP goes live
+S3-3	Begin SBOM generation (CycloneDX JSON) for all three language implementations	CRA Art. 14 requirement; needed before VDP goes live. `python -m cbom scan` (docs/NAPQES_CBOM_DISCOVERY.md) now emits a CycloneDX 1.6 CBOM of crypto assets and crypto libraries; a full component SBOM is still open
 
 ## Stage 4: For IACR ePrint Submission
 ###	Action	Effort

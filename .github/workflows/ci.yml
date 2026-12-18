@@ -44,7 +44,7 @@ jobs:
 
       # ── Static analysis ─────────────────────────────────────────────────
       - name: Ruff lint
-        run: ruff check napqes.py main.py comparator.py tests/
+        run: ruff check napqes.py main.py comparator.py cbom/ tests/
 
       # ── Claim-traceability linter ────────────────────────────────────────
       - name: Claim linter (must exit 0)

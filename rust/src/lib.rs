@@ -51,17 +51,32 @@
 //! error. The v7 decryptors apply a relaxed policy once, after the tag has
 //! verified (CVF-V5-12, CVF-V5-16; see [`decrypt_bytes`]).
 
+// Native-only: these modules use C-backed FrodoKEM, sockets or the OT
+// gateway stack, none of which build for wasm32.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod self_test;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod kem;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod gateway;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod kem_exchange;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ot_frame;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod protocols;
+/// Portal-shield modules (HPKE export schedule, envelope); pure Rust, built
+/// on native and wasm32.
+pub mod shield;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
 // CVF-V5-6: the unpublished `vale` module, its feature and the SPHINCS+
 // dependency it pulled into every build were removed from this crate.
 
 // CVF-29 + CVF-37 + CVF-41: validated + auto-wiped v8 key wrapper.
 mod key;
+#[cfg(feature = "fips_provider")]
+mod fips_provider;
 pub use key::{
     NapqesKey,
     encrypt_bytes_v8_key,
@@ -74,11 +89,14 @@ mod kat_cross_check;
 mod hmac_lanes;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+#[cfg(not(feature = "fips_provider"))]
 use hmac::{Hmac, Mac};
 use key::Secret32;
 use rand::RngCore;
+#[cfg(not(feature = "fips_provider"))]
 use sha2::Sha256;
 
+#[cfg(not(feature = "fips_provider"))]
 type HmacSha256 = Hmac<Sha256>;
 
 pub const NONCE_SIZE: usize = 16;
@@ -102,6 +120,17 @@ fn check_v7_aad_len(aad_len: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Source of every nonce and key element the module generates.
+#[cfg(feature = "fips_provider")]
+fn module_rng() -> fips_provider::ProviderRng {
+    fips_provider::ProviderRng
+}
+
+#[cfg(not(feature = "fips_provider"))]
+fn module_rng() -> rand::rngs::ThreadRng {
+    rand::thread_rng()
+}
+
 // ─── CRNG conditional self-test ──────────────────────────────────────────────
 
 #[cfg(any(test, feature = "legacy-v7", feature = "experimental-stream"))]
@@ -112,7 +141,7 @@ static PREV_NONCE: std::sync::Mutex<Option<[u8; NONCE_SIZE]>> = std::sync::Mutex
 #[cfg(any(test, feature = "legacy-v7", feature = "experimental-stream"))]
 fn generate_nonce_with_crng_check() -> Result<[u8; NONCE_SIZE], String> {
     let mut nonce = [0u8; NONCE_SIZE];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    module_rng().fill_bytes(&mut nonce);
     let mut prev = PREV_NONCE.lock().map_err(|_| "CRNG mutex poisoned".to_string())?;
     #[cfg(feature = "fault_injection")]
     if self_test::fault_injection::CRNG_STUCK.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -268,7 +297,7 @@ pub fn generate_prime_numbers(count: usize, min_val: u64, max_val: u64) -> Resul
             min_val, max_val
         ));
     }
-    let mut rng = rand::thread_rng();
+    let mut rng = module_rng();
     let dist = Uniform::new_inclusive(min_val, max_val);
     let max_attempts = (count.max(1) as u64).saturating_mul(KEYGEN_DRAWS_PER_PRIME);
     let mut primes: Vec<u64> = Vec::with_capacity(count);
@@ -318,6 +347,35 @@ fn key_bytes(key: &[u64]) -> crate::key::SecretBytes {
     crate::key::SecretBytes::new(out)
 }
 
+/// v7 HMAC key from a prime tuple, with the SP 800-131A key-length rules of
+/// FIPS builds: tag generation needs at least 112 bits; verification of
+/// archived ciphertexts (legacy use) accepts shorter keys but not an empty
+/// one, which a provider cannot key HMAC with (OpenSSL refuses it). The check
+/// depends only on the caller's key, so on decryption it reveals nothing
+/// about the ciphertext before the tag (CVF-V5-12).
+fn v7_key_bytes(key: &[u64], generate: bool) -> Result<crate::key::SecretBytes, String> {
+    let kb = key_bytes(key);
+    if cfg!(feature = "fips_provider") {
+        if kb.is_empty() {
+            return Err("Key must be a non-empty list of primes.".into());
+        }
+        if generate && kb.len() < 14 {
+            return Err(format!(
+                "Key of {} prime(s) ({} bits) is below the 112-bit HMAC key minimum for tag generation in FIPS builds.",
+                key.len(),
+                kb.len() * 8
+            ));
+        }
+    }
+    Ok(kb)
+}
+
+#[cfg(feature = "fips_provider")]
+fn hmac_digest(kb: &[u8], data: &[u8]) -> [u8; 32] {
+    fips_provider::hmac_sha256(kb, data)
+}
+
+#[cfg(not(feature = "fips_provider"))]
 fn hmac_digest(kb: &[u8], data: &[u8]) -> [u8; 32] {
     let mut mac = HmacSha256::new_from_slice(kb).expect("hmac");
     mac.update(data);
@@ -390,6 +448,25 @@ impl Prf for crate::key::SecretBytes {
     fn prf_parts(&self, parts: &[&[u8]]) -> [u8; 32] { hmac_digest_parts(self, parts) }
 }
 
+/// HMAC-SHA256 key absorbed once into the validated provider; each PRF call
+/// duplicates the keyed provider context. Replaces the one-block shortcut of
+/// the pure-Rust variant, which runs SHA-256 outside the provider.
+#[cfg(feature = "fips_provider")]
+pub(crate) struct HmacKey(fips_provider::ProviderHmacKey);
+
+#[cfg(feature = "fips_provider")]
+impl HmacKey {
+    pub(crate) fn new(kb: &[u8]) -> Self {
+        Self(fips_provider::ProviderHmacKey::new(kb))
+    }
+}
+
+#[cfg(feature = "fips_provider")]
+impl Prf for HmacKey {
+    #[inline]
+    fn prf(&self, data: &[u8]) -> [u8; 32] { self.0.mac(data) }
+}
+
 /// HMAC-SHA256 with the key already absorbed.
 ///
 /// A v8 message makes thousands of HMAC calls under one format subkey.
@@ -401,6 +478,7 @@ impl Prf for crate::key::SecretBytes {
 /// in a key object, a static or a thread-local. The state it holds is
 /// equivalent to `sk_fmt` and, like the per-call `Hmac` values it replaces,
 /// is not wiped on drop: `hmac` 0.12 offers no zeroisation.
+#[cfg(not(feature = "fips_provider"))]
 pub(crate) struct HmacKey {
     mac: HmacSha256,
     /// SHA-256 states after absorbing the inner (ipad) and outer (opad) key blocks. Set when the
@@ -409,12 +487,15 @@ pub(crate) struct HmacKey {
 }
 
 /// SHA-256 initial state (FIPS 180-4, 5.3.3).
+#[cfg(not(feature = "fips_provider"))]
 const SHA256_IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 /// Longest message whose SHA-256 padding still fits in one 64-byte block.
+#[cfg(not(feature = "fips_provider"))]
 const ONE_BLOCK_MAX: usize = 55;
 
+#[cfg(not(feature = "fips_provider"))]
 impl HmacKey {
     pub(crate) fn new(kb: &[u8]) -> Self {
         let pads = if kb.len() <= 64 {
@@ -442,6 +523,7 @@ impl HmacKey {
 }
 
 /// Write a SHA-256 state as its 32-byte big-endian digest.
+#[cfg(not(feature = "fips_provider"))]
 #[inline]
 fn sha256_state_bytes(st: &[u32; 8]) -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -462,7 +544,6 @@ fn inner_block(data: &[u8]) -> [u8; 64] {
     blk[56..].copy_from_slice(&(((64 + data.len()) as u64) * 8).to_be_bytes());
     blk
 }
-
 impl Prf for HmacKey {
     fn prf_batch(&self, inputs: &[DerivSpec], out: &mut [[u8; 32]]) {
         assert_eq!(inputs.len(), out.len(), "prf_batch: inputs and out differ in length");
@@ -1269,8 +1350,8 @@ pub fn encrypt(message: &[u32], key: &[u64]) -> Result<([u8; NONCE_SIZE], Vec<u6
         ));
     }
     validate_key(key)?;
+    let kb = v7_key_bytes(key, true)?;
     let nonce = generate_nonce_with_crng_check()?;
-    let kb = key_bytes(key);
     let noise_p = derive_noise_p(&kb, &nonce);
     let padded = pad_message(message, &kb, &nonce);
     let cypher = emit_tokens_v7(&padded, &kb, &nonce, noise_p, key)?;
@@ -1369,7 +1450,7 @@ pub fn decrypt(nonce: &[u8], cypher: &[u64], key: &[u64]) -> Result<Vec<u32>, St
     #[cfg(feature = "fips_gate")]
     self_test::require_post().map_err(|e| e.to_string())?;
     validate_key_v7_decrypt(key)?; // CVF-V5-16
-    let kb = key_bytes(key);
+    let kb = v7_key_bytes(key, false)?;
     decrypt_core(nonce, cypher, key, &kb)
 }
 
@@ -1708,7 +1789,7 @@ fn seal_v7(
     nonce: &[u8; NONCE_SIZE],
     aad: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let kb = key_bytes(key);
+    let kb = v7_key_bytes(key, true)?;
     let noise_p = derive_noise_p(&kb, nonce);
     let padded = pad_message(codepoints, &kb, nonce);
     let cypher = emit_tokens_v7(&padded, &kb, nonce, noise_p, key)?;
@@ -1738,7 +1819,7 @@ fn open_v7(ciphertext: &[u8], key: &[u64], aad: &[u8]) -> Result<Vec<u32>, Strin
             NONCE_SIZE + TAG_SIZE
         ));
     }
-    let kb = key_bytes(key);
+    let kb = v7_key_bytes(key, false)?;
     let split = ciphertext.len() - TAG_SIZE;
     let payload = &ciphertext[..split];
     let recv_tag = &ciphertext[split..];
@@ -2101,7 +2182,7 @@ pub fn generate_v8_key(
     }
     let primes = generate_prime_numbers(count, min_val, max_val)?;
     let mut sk = [0u8; SK_SIZE];
-    rand::thread_rng().fill_bytes(&mut sk);
+    module_rng().fill_bytes(&mut sk);
     Ok((primes, sk))
 }
 
@@ -3502,6 +3583,7 @@ mod tests {
 
     /// A v7 ciphertext whose tag verifies under `key` regardless of whether
     /// `key` passes validation (key_bytes and HMAC are defined for any key).
+    #[cfg(not(feature = "fips_provider"))]
     fn v7_tagged_under(key: &[u64]) -> Vec<u8> {
         let mut ct = vec![0u8; NONCE_SIZE + 8 * 20];
         let tag = compute_auth_tag(&key_bytes(key), b"", &ct, AAD_LEN_WIDTH_V7);
@@ -3509,6 +3591,8 @@ mod tests {
         ct
     }
 
+    // Sub-112-bit keys: FIPS builds stop these before validation (fips_v7_rejects_sub_112_bit_keys).
+    #[cfg(not(feature = "fips_provider"))]
     #[test]
     fn cvf15_v7_decrypt_bytes_rejects_empty_key() {
         // CVF-V5-12: a forged ciphertext fails the tag before validation runs;
@@ -3547,6 +3631,7 @@ mod tests {
         assert!(err.contains("non-empty"), "expected empty-key error, got: {}", err);
     }
 
+    #[cfg(not(feature = "fips_provider"))]
     #[test]
     fn cvf15_v7_decrypt_str_rejects_bad_key() {
         let ct = STANDARD.encode(v7_tagged_under(&[1]));
@@ -3560,12 +3645,30 @@ mod tests {
         assert!(err.contains("not prime"), "expected primality error, got: {}", err);
     }
 
+    #[cfg(not(feature = "fips_provider"))]
     #[test]
     fn cvf15_v7_decrypt_raw_rejects_bad_key() {
         let err = decrypt_raw(&[0u8; 100], &[], b"").unwrap_err();
         assert!(err.contains("Authentication failed"), "got: {}", err);
         let err = decrypt_raw(&v7_tagged_under(&[5, 5]), &[5, 5], b"").unwrap_err();
         assert!(err.contains("duplicates"), "expected duplicate error, got: {}", err);
+    }
+
+    // FIPS builds: errors, not provider panics, for keys HMAC cannot use (SP 800-131A).
+    #[cfg(feature = "fips_provider")]
+    #[test]
+    fn fips_v7_hmac_key_length_rules() {
+        assert!(decrypt_bytes(&[0u8; 100], &[], b"").unwrap_err().contains("non-empty"));
+        assert!(decrypt_raw(&[0u8; 100], &[], b"").unwrap_err().contains("non-empty"));
+        for key in [&[1_000_003][..], &[1_000_003, 1_000_033][..]] {
+            let err = encrypt_bytes("hi", key, b"").unwrap_err();
+            assert!(err.contains("112-bit"), "got: {}", err);
+            // Legacy-use verification still runs (and fails the forged tag).
+            assert!(decrypt_bytes(&[0u8; 100], key, b"").unwrap_err().contains("Authentication failed"));
+        }
+        let three = [1_000_003, 1_000_033, 1_000_037];
+        let ct = encrypt_bytes("hi", &three, b"").unwrap();
+        assert_eq!(decrypt_bytes(&ct, &three, b"").unwrap(), "hi");
     }
 
     #[test]

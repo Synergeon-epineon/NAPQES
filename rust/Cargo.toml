@@ -41,12 +41,21 @@ fips_integrity = []
 # security model or proof in the paper and is outside the audited claims.
 # Off by default.
 experimental-stream = []
+# FIPS 140-3 builds: route every AEAD HMAC-SHA256 through the platform's
+# CAVP-validated provider (Windows CNG; OpenSSL 3.x FIPS provider elsewhere)
+# instead of the pure-Rust hmac/sha2 crates. Output is byte-identical; KAT-0
+# and KAT-4 check it at power-on. The KEM (outside the approved boundary)
+# keeps the Rust crates.
+fips_provider = ["dep:windows-sys", "dep:openssl", "dep:openssl-sys"]
 # Benchmark-only: disable SHA-NI so HMAC-SHA256 runs in portable software.
 soft_sha = ["sha2/force-soft"]
 # Exposes a v8 re-tag hook so cargo-fuzz can reach post-authentication paths.
 fuzzing = []
 # CVF-V5-27: exposes the tag comparator to examples/dudect_harness.rs.
 ct_bench = []
+# Test-only wasm exports (deterministic ephemeral key, open, raw v8). Never
+# enable for the portal bundle.
+wasm-test-api = []
 
 [dependencies]
 hmac = "0.12"
@@ -56,12 +65,24 @@ base64 = "0.22"
 rand = "0.8"
 subtle = "2"
 hkdf = "0.12"
-pqcrypto-frodo = "0.4"
-pqcrypto-traits = "0.3"
-# Classical half of the hybrid key establishment (ANSSI PQC doctrine).
+# Outer layer of the portal shield (pure Rust, builds for wasm32).
+aes-gcm = "0.10"
+# Strict Ed25519 verification of the signed portal-shield policy (pure Rust).
+ed25519-dalek = "2"# Classical half of the hybrid key establishment (ANSSI PQC doctrine).
+# Post-quantum: X-Wing hybrid KEM (ML-KEM-768 + X25519) and ML-DSA-65 policy
+# signatures, both pure Rust so they build for wasm32.
+x-wing = "0.1"
+ml-dsa = "0.1"# Classical half of the hybrid key establishment (ANSSI PQC doctrine).
+# Pure Rust, so it is also built for wasm32 (portal shield).
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Native-only dependencies: C-backed FrodoKEM and the OT gateway stack. They
+# are excluded on wasm32 so the AEAD core builds for the browser.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pqcrypto-frodo = "0.4"
+pqcrypto-traits = "0.3"
 # CVF-23: narrowed off "full" to only the tokio features actually reached
 # from `kem_exchange.rs` and `bin/ls_gateway.rs` — macros (#[tokio::main],
 # #[tokio::test]), rt-multi-thread (Runtime + tokio::spawn + JoinSet),
@@ -76,6 +97,15 @@ clap = { version = "4", features = ["derive"] }
 socket2 = "0.6"
 syslog = "6"
 
+# Browser build: crypto.getRandomValues backs rand/getrandom; wasm-bindgen
+# exposes the portal-shield API (src/wasm.rs).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+# crypto-common 0.2 (ml-kem / ml-dsa / x-wing) builds getrandom 0.4, which needs
+# its browser backend selected (also needs the rustflag in .cargo/config.toml).
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+wasm-bindgen = "0.2"
+
 # Use the CPU's SHA-256 instructions on 64-bit ARM. sha2 0.10 uses the ARMv8
 # SHA instructions only with its "asm" feature; it checks the CPU at run time
 # and falls back to software. x86-64 already detects SHA-NI without it, and
@@ -83,6 +113,14 @@ syslog = "6"
 # is unchanged: it is the same SHA-256.
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[target.'cfg(not(windows))'.dependencies]
+# OpenSSL 3.x is required: the FIPS check calls EVP_default_properties_is_fips_enabled.
+openssl = { version = "0.10", optional = true }
+openssl-sys = { version = "0.9", optional = true }
 
 [dev-dependencies]
 dudect-bencher = "0.6"

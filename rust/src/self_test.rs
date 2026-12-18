@@ -6,6 +6,10 @@
 //! operations after a self-test failure.
 //!
 //! Tests performed:
+//!   KAT-0  HMAC-SHA256 CAST (IG 10.3.A): RFC 4231 test case 2 through the
+//!          module's HMAC function (the validated provider in
+//!          `fips_provider` builds). Covers SHA-256, which is used only
+//!          inside HMAC.
 //!   KAT-1  v7 encrypt: known plaintext → reference ciphertext (bit-exact).
 //!   KAT-2  v7 decrypt: reference ciphertext → original plaintext.
 //!   KAT-3  v7 tamper: flipped tag byte → authentication failure.
@@ -179,6 +183,14 @@ fn ensure_post_for_unit_tests() {
 fn ensure_post_for_unit_tests() {}
 
 // ─── KAT constants ───────────────────────────────────────────────────────────
+
+// KAT-0: RFC 4231 section 4.3 (test case 2), HMAC-SHA-256.
+const KAT_HMAC_KEY: &[u8] = b"Jefe";
+const KAT_HMAC_DATA: &[u8] = b"what do ya want for nothing?";
+const KAT_HMAC_EXPECTED: [u8; 32] = [
+    0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
+    0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43,
+];
 
 const KAT_KEY: &[u64] = &[1_000_003, 1_000_033, 1_000_037, 1_000_039];
 const KAT_NONCE: [u8; 16] = [
@@ -609,6 +621,12 @@ const KAT_KEM_EXPECTED_KEY: [u64; 13] = [
 /// Errors returned by power-on self-tests.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SelfTestError {
+    /// `fips_provider` builds: the validated provider is not the one in use
+    /// (for OpenSSL, the FIPS provider is not loaded or `fips=yes` is not the
+    /// default property).
+    ProviderNotFips(&'static str),
+    /// KAT-0: HMAC-SHA256 output did not match RFC 4231 test case 2.
+    KatHmacMismatch,
     /// KAT-1: v7 encrypt output did not match reference ciphertext.
     KatEncryptMismatch,
     /// KAT-2: v7 decrypt output did not match original plaintext.
@@ -647,7 +665,9 @@ pub enum SelfTestError {
 impl fmt::Display for SelfTestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::KatEncryptMismatch     => write!(f, "KAT-1 FAIL: v7 encrypt output mismatch"),
+            Self::ProviderNotFips(s)     => write!(f, "FIPS provider check FAIL: {}", s),
+            Self::KatHmacMismatch        => write!(f, "KAT-0 FAIL: HMAC-SHA256 output mismatch"),
+            Self::KatEncryptMismatch    => write!(f, "KAT-1 FAIL: v7 encrypt output mismatch"),
             Self::KatDecryptMismatch     => write!(f, "KAT-2 FAIL: v7 decrypt output mismatch"),
             Self::KatTamperNotRejected   => write!(f, "KAT-3 FAIL: v7 tampered ciphertext was not rejected"),
             Self::KatV8EncryptFailed     => write!(f, "KAT-4 FAIL: v8 encrypt round-trip failed"),
@@ -703,6 +723,9 @@ pub fn run_power_on_self_tests() -> Result<(), SelfTestError> {
         if fault_injection::FAIL_NEXT_POST.swap(false, Ordering::AcqRel) {
             return Err(SelfTestError::InternalError("fault injected"));
         }
+        #[cfg(feature = "fips_provider")]
+        crate::fips_provider::environment_check().map_err(SelfTestError::ProviderNotFips)?;
+        kat_hmac()?;
         kat_encrypt()?;
         kat_decrypt()?;
         kat_tamper_rejection()?;
@@ -722,6 +745,16 @@ pub fn run_power_on_self_tests() -> Result<(), SelfTestError> {
         Err(_) => POST_STATE.store(POST_FAILED, Ordering::Release),
     }
     result
+}
+
+// ─── KAT-0: HMAC-SHA256 CAST ─────────────────────────────────────────────────
+
+fn kat_hmac() -> Result<(), SelfTestError> {
+    if crate::ct_eq_bytes(&crate::hmac_digest(KAT_HMAC_KEY, KAT_HMAC_DATA), &KAT_HMAC_EXPECTED) {
+        Ok(())
+    } else {
+        Err(SelfTestError::KatHmacMismatch)
+    }
 }
 
 // ─── KAT-1: encrypt ──────────────────────────────────────────────────────────
@@ -990,6 +1023,11 @@ mod tests {
     #[test]
     fn all_self_tests_pass() {
         run_power_on_self_tests().expect("power-on self-tests failed");
+    }
+
+    #[test]
+    fn kat0_hmac_sha256_rfc4231() {
+        kat_hmac().expect("KAT-0 failed");
     }
 
     #[test]
