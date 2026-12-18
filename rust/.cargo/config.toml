@@ -1,0 +1,6 @@
+# Browser (wasm32) build only; native builds are unaffected.
+# getrandom 0.3+ needs the backend chosen explicitly: it is pulled in by
+# crypto-common (ml-kem, ml-dsa, x-wing). Pairs with the `wasm_js` feature
+# enabled in Cargo.toml.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", 'getrandom_backend="wasm_js"']

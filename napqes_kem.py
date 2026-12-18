@@ -1,8 +1,8 @@
 """
-napqes_kem.py — hybrid FrodoKEM-640-AES + X25519 key establishment for NAPQES
+napqes_kem.py — hybrid FrodoKEM-640-SHAKE + X25519 key establishment for NAPQES
 
 Two-phase key establishment:
-  1. KEM phase: FrodoKEM-640-AES (unstructured LWE, no ring/ideal structure)
+  1. KEM phase: FrodoKEM-640-SHAKE (unstructured LWE, no ring/ideal structure)
      establishes a 16-byte post-quantum shared secret, and X25519 establishes a
      32-byte classical shared secret, between Alice and Bob.
   2. Derivation phase: HKDF-SHA256 + counter-mode HMAC-SHA256 converts the
@@ -42,7 +42,7 @@ Usage (Alice = key-holder, Bob = sender):
     assert pt == "hello"
 
 Security notes:
-  - FrodoKEM-640-AES is an IND-CCA2 KEM with NIST security level 1 (~128-bit
+  - FrodoKEM-640-SHAKE is an IND-CCA2 KEM with NIST security level 1 (~128-bit
     classical, ~128-bit post-quantum against Grover on the symmetric layer).
   - Both shared secrets pass through HKDF-Extract (domain separation,
     extraction) before any use. Because HKDF-Extract is a PRF keyed by the
@@ -72,7 +72,7 @@ from cryptography.hazmat.primitives.serialization import (
 
 import napqes
 
-KEM_VARIANT = "FrodoKEM-640-AES"
+KEM_VARIANT = "FrodoKEM-640-SHAKE"
 NAPQES_KEY_COUNT = 13
 
 _MIN_PRIME = 1_000_000
@@ -83,7 +83,7 @@ _HKDF_INFO = b"v1"
 
 _PRIME_RANGE = _MAX_PRIME - _MIN_PRIME
 
-#: Wire sizes of the FrodoKEM-640-AES artefacts, used to split the concatenated
+#: Wire sizes of the FrodoKEM-640-SHAKE artefacts, used to split the concatenated
 #: hybrid blobs. Cross-checked by ``tests/test_kem.py::TestKeySizes``.
 FRODO_PUBLIC_KEY_SIZE = 9_616
 FRODO_SECRET_KEY_SIZE = 19_888
@@ -104,12 +104,14 @@ HYBRID_CIPHERTEXT_SIZE = FRODO_CIPHERTEXT_SIZE + X25519_KEY_SIZE
 #: Domain separation for the hybrid derivation. Distinct from ``_HKDF_SALT`` so
 #: that a hybrid and a Frodo-only exchange can never derive the same key even
 #: if an attacker could force the same FrodoKEM shared secret in both.
+# Frozen domain-separation label (predates the move to FrodoKEM-640-SHAKE);
+# kept byte-for-byte so the hybrid known-answer vectors stay stable.
 _HYBRID_HKDF_SALT = b"NAPQES-hybrid-FrodoKEM640AES-X25519-prime-key"
 _HYBRID_HKDF_INFO_PREFIX = b"v2"
 
 
 def keygen() -> tuple[bytes, bytes]:
-    """Generate a FrodoKEM-640-AES keypair.
+    """Generate a FrodoKEM-640-SHAKE keypair.
 
     Returns:
         (public_key, secret_key) as raw bytes.
@@ -128,7 +130,7 @@ def encapsulate(public_key: bytes) -> tuple[bytes, list[int]]:
     """Encapsulate a fresh shared secret to *public_key*.
 
     Args:
-        public_key: FrodoKEM-640-AES public key (9 616 bytes) from keygen().
+        public_key: FrodoKEM-640-SHAKE public key (9 616 bytes) from keygen().
 
     Returns:
         (kem_ciphertext, napqes_key)
@@ -146,8 +148,8 @@ def decapsulate(ciphertext: bytes, secret_key: bytes) -> list[int]:
     """Decapsulate *ciphertext* using *secret_key*, recovering the NAPQES key.
 
     Args:
-        ciphertext: FrodoKEM-640-AES ciphertext (9 720 bytes) from encapsulate().
-        secret_key: FrodoKEM-640-AES secret key (19 888 bytes) from keygen().
+        ciphertext: FrodoKEM-640-SHAKE ciphertext (9 720 bytes) from encapsulate().
+        secret_key: FrodoKEM-640-SHAKE secret key (19 888 bytes) from keygen().
 
     Returns:
         The NAPQES prime-list key that the encapsulator holds.
@@ -176,7 +178,7 @@ def _derive_napqes_key(shared_secret: bytes,
     The resulting list is ordered (key ordering is a security parameter).
 
     Args:
-        shared_secret: Raw bytes from the KEM (16 bytes for FrodoKEM-640-AES).
+        shared_secret: Raw bytes from the KEM (16 bytes for FrodoKEM-640-SHAKE).
         count: Number of distinct primes to derive (default: 13).
 
     Returns:
@@ -242,7 +244,7 @@ def _expand_seed_to_primes(seed: bytes, count: int) -> list[int]:
     return primes
 
 
-# ─── Hybrid key establishment: FrodoKEM-640-AES + X25519 ─────────────────────
+# ─── Hybrid key establishment: FrodoKEM-640-SHAKE + X25519 ─────────────────────
 #
 # ANSSI's post-quantum doctrine requires that a post-quantum mechanism be
 # *hybridised* with a well-understood classical one until the post-quantum
@@ -300,7 +302,7 @@ def _derive_napqes_key_hybrid(ss_pq: bytes, ss_ec: bytes, transcript: bytes,
 
 
 def keygen_hybrid() -> tuple[bytes, bytes]:
-    """Generate a hybrid FrodoKEM-640-AES + X25519 keypair.
+    """Generate a hybrid FrodoKEM-640-SHAKE + X25519 keypair.
 
     Returns:
         ``(public_key, secret_key)`` where

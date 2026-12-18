@@ -1301,7 +1301,7 @@ hex rule on every push and pull request.
 | **Status** | **Shipped** (Python + Rust) |
 
 **Description.** `keygen_hybrid` / `encapsulate_hybrid` /
-`decapsulate_hybrid` combine FrodoKEM-640-AES with X25519
+`decapsulate_hybrid` combine FrodoKEM-640-SHAKE with X25519
 (ephemeral-static). Both shared secrets are concatenated
 (`ss_frodo || ss_x25519`, fixed order) into a single HKDF-SHA256 extract
 under a dedicated salt, with the full session transcript — both public keys
@@ -1334,6 +1334,63 @@ yield the same NAPQES key under both.
 - The candidate reduction `digest[:8] mod 14,000,000` is not unbiased range
   sampling. The bias is bounded by `14 x 10^6 / 2^64 < 2^-40` per draw and
   is negligible, but it is not zero.
+
+## LSK2-SUITES — LegacyShield key exchange: FrodoKEM-1344, X25519, suite identifier
+
+| Field | Value |
+|---|---|
+| **ID** | LSK2-SUITES (2026-12-01) |
+| **Category** | Key establishment |
+| **Severity** | Informational (strengthening) |
+| **Affects** | `rust/src/kem.rs` (`KemSuite`), `rust/src/kem_exchange.rs`, `rust/src/gateway.rs`, `rust/src/self_test.rs` |
+| **Owner** | TBD |
+| **Status** | **Shipped** (Rust gateway) |
+
+**Description.** The LegacyShield key exchange (LSK2) now:
+
+- defaults to **FrodoKEM-1344-SHAKE** (NIST level 5). FrodoKEM-976-SHAKE
+  and FrodoKEM-640-SHAKE remain configurable (`kem_suite` on the server,
+  `kem_accept_suites` on the client);
+- carries a one-byte **suite identifier** in the responder's hello and binds
+  it into the transcript hash, so rewriting it fails key confirmation;
+- adds an **ephemeral X25519** exchange. Against a passive attacker, the
+  session key stays secret while any one of FrodoKEM, X25519 or the PSK
+  holds;
+- has a configurable timeout (`kem_exchange_timeout_secs`, default 15 s)
+  for slow links.
+
+**Rationale.** CIRG's 30 November 2026 assessment of new lattice results
+recommends the highest security level an application can support, hybrids
+of different mathematical foundations, and algorithm agility. BSI
+recommends FrodoKEM only at levels 3 and 5. Gateways re-key periodically, so
+the cost of 1344 is small: about 31 ms of CPU and 43 KB per exchange on the
+development machine (release build), against 8 ms and 19 KB for 640. See
+`docs/NAPQES_STATEMENT_LATTICE_CRYPTANALYSIS_2026-12.md`.
+
+**Evidence.** The 976 and 1344 known answers are vector 0 of the official
+FrodoKEM reference KAT files (microsoft/PQCrypto-LWEKE at `d7037cc`), run in
+POST KAT-8. `kem_exchange` tests cover every suite: suite refusal, unknown
+identifier, size mismatch, small-order X25519 point, substituted keys,
+transcript binding, timeout. The `ls_gateway` integration test
+`suite_below_policy_never_opens_the_link` checks fail-closed behaviour
+between two gateways.
+
+**Residuals.**
+
+- **FrodoKEM encoding.** `pqcrypto-frodo` 0.4 implements the NIST Round-3
+  encoding. The current reference implementation (2023 revision) adds a
+  salt and changes ciphertext sizes (640: 9,752 B; 976: 15,792 B; 1344:
+  21,696 B). We expect the ISO/IEC 18033-2 amendment to follow the 2023
+  revision; this still has to be checked against the published ISO text. Moving to it needs another
+  implementation and new suite identifiers; the identifier field makes this
+  possible without another format change.
+- **Not interoperable** with gateways running the earlier LSK2 working-tree
+  builds (no suite byte, no X25519) or the committed pre-LSK2 exchange.
+  Upgrade both gateways of a pair together.
+- The hybrid API (`napqes_kem.py`, `kem::*_hybrid`) still uses
+  FrodoKEM-640-SHAKE and carries no suite identifier.
+- No public-key (certificate) authentication; the PSK remains the only
+  authenticator.
 
 ## V3-CVF14 / V3-CVF24 — Only the tag comparison is constant-time
 

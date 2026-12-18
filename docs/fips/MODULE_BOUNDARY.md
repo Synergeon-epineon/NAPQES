@@ -5,6 +5,13 @@
 **Date:** 2026-05-28  
 **Status:** DRAFT — pending CMVP lab review
 
+> **Open items (2026-12-07), see [CMVP_SUBMISSION.md §4](CMVP_SUBMISSION.md):**
+> **G-3:** the crate builds only an `rlib`; the `.dll` / `.so` described below
+> needs `crate-type = ["cdylib", "rlib"]`, and INT-2 must hash the library file
+> instead of `current_exe()`. **G-5:** the KEM modules (`kem`, `kem_exchange`)
+> are compiled into the same library, so they are inside this boundary as
+> non-approved services.
+
 ---
 
 ## 1. Module Type
@@ -132,7 +139,8 @@ The following are explicitly **outside** the module boundary:
 |---|---|
 | OS DRBG (`getrandom` / `BCryptGenRandom` / `getentropy`) | OS-provided service; consumed but not implemented by the module |
 | `rand` crate internals | Wrapper over OS DRBG; consumed at the nonce-generation boundary |
-| `hmac` and `sha2` Rust crates | Underlying cryptographic primitive libraries; CAVP validation is obtained from the provider, not re-implemented |
+| Windows CNG / OpenSSL 3 FIPS provider | Validated provider for HMAC-SHA256 and the DRBG in `fips_provider` builds |
+| `hmac` and `sha2` Rust crates | Not used for approved services in `fips_provider` builds (still used by the non-approved KEM code and non-FIPS builds) |
 | Base64 encoder/decoder (`base64` crate) | Non-cryptographic encoding utility |
 | Caller application code | Outside boundary; caller is responsible for key management |
 | `main.rs` and `bin/sts.rs` | Driver executables; not part of the library module |
@@ -176,5 +184,4 @@ feature refuse to operate without it.
 |---|---|---|---|
 | HMAC-SHA256 | FIPS 198-1 / FIPS 180-4 | K×5 bytes (K ≥ 7, ≥ 35 bytes) | All keyed derivations + authentication tag |
 | SHA-256 | FIPS 180-4 | N/A (used inside HMAC) | Inner hash function |
-
-No other cryptographic algorithms are implemented inside the boundary.
+| FrodoKEM-640/976/1344-SHAKE, X25519, HKDF | — | — | Non-approved KEM services (G-5) |

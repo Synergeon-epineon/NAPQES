@@ -3,8 +3,9 @@
 **Module name:** NAPQES Cryptographic Module  
 **Module version:** 0.1 (Rust core, `napqes` crate v0.1.0)  
 **FIPS 140-3 security level:** Level 1 (software)  
-**Date:** 2026-05-28  
-**Status:** DRAFT — pending CMVP lab review
+**Date:** 2026-12-07 (first draft 2026-05-28)  
+**Status:** DRAFT — pending CMVP lab review. Submission scope and open gaps: [CMVP_SUBMISSION.md](CMVP_SUBMISSION.md)  
+**FIPS build:** `cargo build --release --features fips_provider,fips_gate,fips_integrity`
 
 ---
 
@@ -51,14 +52,16 @@ the library's exported symbols.
 | `run_power_on_self_tests` | Power-on known-answer tests |
 | Internal HMAC helpers | `hmac_digest`, `key_bytes`, domain derivation functions |
 | Self-test engine | `self_test::run_power_on_self_tests`, integrity check |
+| `fips_provider` backend | Calls to the validated provider (CNG / OpenSSL FIPS) for HMAC-SHA256 and the DRBG |
+| KEM services (`kem`, `kem_exchange`: FrodoKEM, X25519, LSK2) | Compiled into the same crate; **non-approved services** (§3) |
 
 **Outside the boundary:**
 
-- Key transport / key agreement protocols.
+- Network transport of key-exchange messages (the TCP gateway in `bin/ls_gateway.rs`).
 - Entity authentication / digital signatures.
 - Network transport (TLS, QUIC).
 - Application logic, session management.
-- The operating system's DRBG / entropy source (consumed via `rand::thread_rng`, which delegates to the OS).
+- The validated provider itself (Windows CNG, OpenSSL 3 FIPS provider) and the operating system's entropy source.
 
 See [MODULE_BOUNDARY.md](MODULE_BOUNDARY.md) for a detailed boundary diagram and
 description.
@@ -67,18 +70,28 @@ description.
 
 ## 3. Approved Security Functions
 
-| Function | Standard | Mode | Status |
-|---|---|---|---|
-| HMAC-SHA256 | FIPS 198-1, FIPS 180-4 | PRF (keyed derivation + authentication tag) | Approved |
-| SHA-256 | FIPS 180-4 | Used exclusively inside HMAC | Approved (via HMAC) |
-| DRBG (OS-provided) | SP 800-90A (platform-dependent) | Random nonce and key-element generation | Approved (see §6) |
+With the `fips_provider` feature, the approved functions are executed by the
+platform's validated provider: Windows CNG on Windows, the OpenSSL 3 FIPS
+provider on Linux and macOS. Whether this module's certificate can rely on
+that delegation is lab question Q1 in [CMVP_SUBMISSION.md](CMVP_SUBMISSION.md).
+
+| Function | Standard | Mode | Provider (`fips_provider`) | Status |
+|---|---|---|---|---|
+| HMAC-SHA256 | FIPS 198-1, FIPS 180-4 | PRF (keyed derivation + authentication tag), integrity test | CNG `BCryptHash` / OpenSSL `EVP` HMAC | Approved |
+| SHA-256 | FIPS 180-4 | Used exclusively inside HMAC | Same | Approved (via HMAC) |
+| DRBG | SP 800-90A | Nonce, `sk` and key-element generation | CNG `BCryptGenRandom` (system-preferred RNG) / OpenSSL `RAND_bytes` | Approved (see §6) |
 
 ### Non-Approved Functions
 
 | Function | Status | Note |
 |---|---|---|
-| NAPQES AEAD construction | Non-approved algorithm | Built from FIPS-approved sub-primitives; the AEAD mode itself is not NIST-standardised |
+| NAPQES AEAD encryption / decryption | **Non-approved service** | Built from approved primitives, but the construction is not NIST-standardised. FIPS 140-3 approves only AES modes for symmetric encryption. |
+| FrodoKEM-640/976/1344-SHAKE | Non-approved service | Not selected by NIST (FIPS 203 is ML-KEM) |
+| X25519 | Non-approved service | Not in SP 800-56A / SP 800-186 for key agreement |
+| HKDF inside the KEM combiner | Non-approved use | Used only by the non-approved KEM services |
 | Prime generation (`is_prime`) | Non-security function | Deterministic computation; not a cryptographic primitive |
+
+**Approved-service indicator:** not implemented yet (gap G-4, IG 2.4.C).
 
 The NAPQES module uses FIPS-approved sub-primitives in approved modes. The
 AEAD construction built on top of these primitives has not been standardised
@@ -142,9 +155,18 @@ Platform-specific DRBG sources:
 | Windows ≥ Vista | `BCryptGenRandom` | SP 800-90A CTR_DRBG (CNG, CAVP-validated) |
 | macOS ≥ 10.12 | `getentropy()` | SP 800-90B compliant |
 
-The `rand::thread_rng()` Rust API delegates to `getrandom`, which maps to the
-above sources. See [DRBG_ATTESTATION.md](../DRBG_ATTESTATION.md) for the full
-entropy source documentation.
+**FIPS builds (`fips_provider`):** every nonce, `sk` and prime-candidate draw
+comes from the provider's SP 800-90A DRBG: `BCryptGenRandom` with
+`BCRYPT_USE_SYSTEM_PREFERRED_RNG` (CNG CTR_DRBG) on Windows, `RAND_bytes`
+(OpenSSL FIPS provider) elsewhere.
+
+**Non-FIPS builds** use `rand::thread_rng()`, a user-space ChaCha12 generator
+seeded from the OS. It is **not** an SP 800-90A DRBG and is not used in FIPS
+builds.
+
+Entropy is passively received from the operating system (gap G-2). See
+[DRBG_ATTESTATION.md](../DRBG_ATTESTATION.md) for the full entropy source
+documentation.
 
 ---
 
@@ -161,6 +183,7 @@ Summary:
 - **Key entry/output:** In-memory only; the module provides no key serialisation or wrapping service.
 - **Key zeroization:** Call `zeroize_key(&mut key)` when the key is no longer needed. Uses `ptr::write_volatile` to prevent compiler elision.
 - **Key storage:** The module does not store keys. Persistence is the caller's responsibility.
+- **FIPS builds — v7 HMAC key minimum (SP 800-131A §3):** Generating a v7 authentication tag requires at least K = 3 primes (key ≥ 15 bytes = 120 bits ≥ 112-bit minimum for HMAC key generation). Verifying archived v7 ciphertexts with shorter keys is allowed by SP 800-131A (legacy-use verification); only an empty key is refused. This is enforced in `rust/src/lib.rs` (`v7_key_bytes`).
 
 ---
 
@@ -169,8 +192,11 @@ Summary:
 ### 8.1 Power-On Self-Tests (POST)
 
 The function `run_power_on_self_tests()` MUST be called by the CO before
-production use. It executes:
+production use. The state model is in [FSM.md](FSM.md). It executes:
 
+0. **CAST — HMAC-SHA256 (KAT-0, IG 10.3.A):** RFC 4231 test case 2 through
+   the module's HMAC function (the validated provider in FIPS builds). It runs
+   first, so HMAC has passed its CAST before the integrity test uses it.
 1. **KAT — encrypt:** Encrypt a fixed plaintext with a fixed key and nonce;
    compare to a known reference ciphertext.
 2. **KAT — decrypt:** Decrypt the known ciphertext; compare to the original
@@ -187,8 +213,10 @@ production use. It executes:
    INT-2 when the reference file is missing; without that feature a missing
    file skips INT-2 (a present but wrong file always fails). INT-1 is a
    separate build-provenance check, not an integrity test.
-5. **KEM known answers (KAT-8):** FrodoKEM-640-AES decapsulation of a
-   pinned (secret key, ciphertext) pair generated by liboqs; the X25519
+5. **KEM known answers (KAT-8):** FrodoKEM-640-SHAKE decapsulation of a
+   pinned (secret key, ciphertext) pair generated by liboqs
+   (`rust/src/kat/frodo640shake_decap_kat.bin`, regenerated 2026-11-27 when
+   the module moved from the AES to the SHAKE variant); the X25519
    RFC 7748 §6.1 vector; and the hybrid combiner on fixed inputs — in
    addition to the FrodoKEM and hybrid pairwise-consistency tests.
 
@@ -240,10 +268,12 @@ The following are **not** claimed by this module:
 
 - FIPS 140-3 validated status (this document describes the module *preparing*
   for CMVP submission, not a validated module).
-- NIST-standardised AEAD algorithm (see `SECURITY_TARGET.md §6.2`).
-- Post-quantum key encapsulation or digital signatures.
+- NIST-standardised AEAD algorithm (see `SECURITY_TARGET.md §6.2`), or
+  FIPS-approved encryption of any kind.
+- FIPS-approved post-quantum key encapsulation or digital signatures (the KEM
+  services are present but non-approved).
 - Resistance to all timing side-channels in the full decrypt path.
-- Key agreement or key transport.
+- Approved key agreement or key transport.
 
 ---
 

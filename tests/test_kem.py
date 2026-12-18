@@ -1,4 +1,4 @@
-"""Tests for napqes_kem — FrodoKEM-640-AES + NAPQES key establishment."""
+"""Tests for napqes_kem — FrodoKEM-640-SHAKE + NAPQES key establishment."""
 
 import os
 import sys
@@ -112,17 +112,17 @@ class TestCrossLanguageVector:
         assert result == expected, f"cross-language mismatch: {result}"
 
     def test_frodo_decap_kat_matches_rust_post(self):
-        # CVF-V5-5: the FrodoKEM-640-AES decapsulation KAT pinned in the Rust
-        # POST (rust/src/kat/frodo640aes_decap_kat.bin = sk || ct) decapsulates
+        # CVF-V5-5: the FrodoKEM-640-SHAKE decapsulation KAT pinned in the Rust
+        # POST (rust/src/kat/frodo640shake_decap_kat.bin = sk || ct) decapsulates
         # to the same key under liboqs. Rust: self_test::KAT_FRODO_EXPECTED_KEY.
         import pathlib
         blob = (pathlib.Path(__file__).resolve().parents[1]
-                / "rust" / "src" / "kat" / "frodo640aes_decap_kat.bin").read_bytes()
+                / "rust" / "src" / "kat" / "frodo640shake_decap_kat.bin").read_bytes()
         sk = blob[:napqes_kem.FRODO_SECRET_KEY_SIZE]
         ct = blob[napqes_kem.FRODO_SECRET_KEY_SIZE:]
         assert napqes_kem.decapsulate(ct, sk) == [
-            5767087, 9638897, 6364217, 9305771, 14328571, 9326249, 14992633,
-            4658327, 5481323, 4521743, 1356431, 7343653, 12284017,
+            6572143, 4857271, 8179679, 5098369, 14365319, 1874893, 6359407,
+            2426551, 6523163, 5443849, 11246783, 1721441, 1075699,
         ]
 
     def test_derive_v8_sk_known_vector(self):
@@ -240,13 +240,13 @@ class TestHybridKeyEstablishment:
 class TestKeySizes:
     def test_public_key_size(self):
         pk, _ = napqes_kem.keygen()
-        assert len(pk) == 9616  # FrodoKEM-640-AES spec
+        assert len(pk) == 9616  # FrodoKEM-640-SHAKE spec
 
     def test_secret_key_size(self):
         _, sk = napqes_kem.keygen()
-        assert len(sk) == 19888  # FrodoKEM-640-AES spec
+        assert len(sk) == 19888  # FrodoKEM-640-SHAKE spec
 
     def test_ciphertext_size(self):
         pk, _ = napqes_kem.keygen()
         ct, _ = napqes_kem.encapsulate(pk)
-        assert len(ct) == 9720  # FrodoKEM-640-AES spec
+        assert len(ct) == 9720  # FrodoKEM-640-SHAKE spec
